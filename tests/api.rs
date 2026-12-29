@@ -717,6 +717,65 @@ async fn inbox_and_outbox_filters_use_form_values() {
     );
 }
 
+#[tokio::test]
+async fn template_management_keeps_sub_account_keys_in_the_form() {
+    use kavenegar::{SendMethod, SourceType};
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":{"id":7,"name":"Login"}}"#,
+    )
+    .await;
+    let c = stub.client();
+    let verify = c.verify();
+    verify
+        .template(7)
+        .sub_account_api_key("child-key")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "verify/gettemplate",
+        &[("id", "7"), ("apiKey", "child-key")],
+    );
+
+    verify
+        .update_template(7, "Login", SourceType::Website, SendMethod::Sms)
+        .text_message("Code %token")
+        .sub_account_local_id("child-7")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "verify/updatetemplate",
+        &[
+            ("templateId", "7"),
+            ("name", "Login"),
+            ("sourceType", "0"),
+            ("sendMethod", "1"),
+            ("textMessage", "Code %token"),
+            ("localId", "child-7"),
+        ],
+    );
+
+    verify
+        .clone_template("NewLogin")
+        .from_id(7)
+        .from_name("ignored")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "verify/clonetemplate",
+        &[("sourceTemplateId", "7"), ("newTemplateName", "NewLogin")],
+    );
+    verify
+        .delete_template(7)
+        .sub_account_api_key("child-key")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "verify/deletetemplate",
+        &[("id", "7"), ("apiKey", "child-key")],
+    );
+}
+
 #[cfg(feature = "call")]
 #[tokio::test]
 async fn tts_round_trips_persian_text_and_distinct_local_ids() {
@@ -781,6 +840,32 @@ async fn server_clock_and_credit_need_no_parameters() {
 }
 
 #[tokio::test]
+async fn an_empty_or_malformed_receipt_does_not_confirm_a_send() {
+    for body in [
+        r#"{"return":{"status":200},"entries":null}"#,
+        r#"{"return":{"status":200},"entries":[]}"#,
+        r#"{"return":{"status":200},"entries":{}}"#,
+        r#"{"return":{"status":200},"entries":[{"messageid":"0"}]}"#,
+    ] {
+        let stub = Stub::start("200 OK", body).await;
+        let c = stub.client();
+        let err = c.sms().send(["0912"], "test").await.unwrap_err();
+        assert!(matches!(err, Error::UnconfirmedSend { method: "send", .. }));
+        assert!(!err.is_retryable());
+        assert!(
+            c.sms()
+                .send_array(["0912"], ["a"])
+                .sender("1000")
+                .await
+                .is_err()
+        );
+        assert!(c.verify().lookup("0912", "Login", "123456").await.is_err());
+        #[cfg(feature = "call")]
+        assert!(c.call().text_to_speech(["0912"], "test").await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn a_missing_balance_is_not_zero() {
     for body in [
         r#"{"return":{"status":200},"entries":{}}"#,
@@ -807,6 +892,286 @@ async fn a_missing_balance_is_not_zero() {
             .unwrap()
             .remaining_credit,
         0
+    );
+}
+
+#[tokio::test]
+async fn each_paid_recipient_requires_a_receipt() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[{"messageid":1}]}"#,
+    )
+    .await;
+    let c = stub.client();
+    let err = c.sms().send(["0912", "0913"], "hi").await.unwrap_err();
+    assert!(matches!(&err, Error::UnconfirmedSend { message_ids, .. } if message_ids == &[1]));
+    assert!(!err.is_retryable());
+    assert!(matches!(
+        c.sms()
+            .send_array(["0912", "0913"], ["a", "b"])
+            .sender("1000")
+            .await,
+        Err(Error::UnconfirmedSend {message_ids, ..}) if message_ids == [1]
+    ));
+    #[cfg(feature = "call")]
+    assert!(matches!(
+        c.call().text_to_speech(["0912", "0913"], "hi").await,
+        Err(Error::UnconfirmedSend {message_ids, ..}) if message_ids == [1]
+    ));
+}
+
+#[tokio::test]
+async fn single_sms_and_lookup_send_all_optional_form_fields() {
+    use kavenegar::{MessageType, VerifyChannel};
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[{"messageid":"123"}]}"#,
+    )
+    .await;
+    let c = stub.client();
+    c.sms()
+        .send(["0912"], "متن & +")
+        .sender("3000123")
+        .schedule_at(1234)
+        .message_type(MessageType::AppMemory)
+        .local_ids([8])
+        .hide_recipient(true)
+        .tag("label")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "sms/send",
+        &[
+            ("receptor", "0912"),
+            ("message", "متن & +"),
+            ("sender", "3000123"),
+            ("date", "1234"),
+            ("type", "3"),
+            ("localid", "8"),
+            ("hide", "1"),
+            ("tag", "label"),
+        ],
+    );
+    let media_id = "3fa85f64-5717-4562-b3fc-2c963f66afa6";
+    c.sms()
+        .send(["0912"], "hi")
+        .policy("flow")
+        .media_id(media_id)
+        .await
+        .unwrap();
+    stub.assert_post(
+        "sms/send",
+        &[
+            ("receptor", "0912"),
+            ("message", "hi"),
+            ("mediaid", media_id),
+            ("policy", "flow"),
+        ],
+    );
+    c.sms()
+        .send_array(["0912"], ["hi"])
+        .sender("1000")
+        .policy("flow")
+        .media_id(media_id)
+        .await
+        .unwrap();
+    stub.assert_post(
+        "sms/sendarray",
+        &[
+            ("receptor", r#"["0912"]"#),
+            ("message", r#"["hi"]"#),
+            ("sender", r#"["1000"]"#),
+            ("mediaid", media_id),
+            ("policy", "flow"),
+        ],
+    );
+    c.verify()
+        .lookup("0912", "Login", "123456")
+        .token2("ب")
+        .token3("C")
+        .token10("دو کلمه")
+        .token20("two words")
+        .channel(VerifyChannel::Sms)
+        .tag("otp")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "verify/lookup",
+        &[
+            ("receptor", "0912"),
+            ("template", "Login"),
+            ("type", "sms"),
+            ("token", "123456"),
+            ("token2", "ب"),
+            ("token3", "C"),
+            ("token10", "دو کلمه"),
+            ("token20", "two words"),
+            ("tag", "otp"),
+        ],
+    );
+    c.sms()
+        .latest_outbox()
+        .page_size(200)
+        .sender("1000")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "sms/latestoutbox",
+        &[("pagesize", "200"), ("sender", "1000")],
+    );
+}
+
+#[tokio::test]
+async fn alternative_template_selectors_are_sent_to_the_intended_method() {
+    use kavenegar::{FallbackMethod, SendMethod, SourceType};
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[{"id":"7"}]}"#,
+    )
+    .await;
+    let c = stub.client();
+    let service = c.verify();
+    service
+        .templates()
+        .page(3)
+        .sub_account_api_key("child")
+        .await
+        .unwrap();
+    stub.assert_post("verify/templatelist", &[("page", "3"), ("apiKey", "child")]);
+    service
+        .templates()
+        .sub_account_local_id("12")
+        .await
+        .unwrap();
+    stub.assert_post("verify/templatelist", &[("localId", "12")]);
+    service
+        .template(7)
+        .sub_account_local_id("12")
+        .await
+        .unwrap();
+    stub.assert_post("verify/gettemplate", &[("id", "7"), ("localId", "12")]);
+    service
+        .clone_template("NewLogin")
+        .from_name("Login")
+        .sub_account_api_key("child")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "verify/clonetemplate",
+        &[
+            ("sourceTemplateName", "Login"),
+            ("newTemplateName", "NewLogin"),
+            ("apiKey", "child"),
+        ],
+    );
+    service
+        .clone_template("Second")
+        .from_id(7)
+        .sub_account_local_id("12")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "verify/clonetemplate",
+        &[
+            ("sourceTemplateId", "7"),
+            ("newTemplateName", "Second"),
+            ("localId", "12"),
+        ],
+    );
+    service
+        .add_template("Login", SourceType::Website, SendMethod::Sms)
+        .text_message("%token")
+        .source_url("https://example.com")
+        .source_name("Example")
+        .sub_account_api_key("child")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "verify/addtemplate",
+        &[
+            ("name", "Login"),
+            ("sourceType", "0"),
+            ("sendMethod", "1"),
+            ("textMessage", "%token"),
+            ("sourceUrl", "https://example.com"),
+            ("sourceName", "Example"),
+            ("apiKey", "child"),
+        ],
+    );
+    service
+        .update_template(7, "Login", SourceType::Website, SendMethod::Call)
+        .fallback_method(FallbackMethod::Sms)
+        .switch_ttl(2)
+        .primary_line_number("1000")
+        .secondary_line_number("2000")
+        .source_url("https://example.com")
+        .source_name("Example")
+        .voice_message("$token")
+        .text_message("%token")
+        .sub_account_api_key("child")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "verify/updatetemplate",
+        &[
+            ("templateId", "7"),
+            ("name", "Login"),
+            ("sourceType", "0"),
+            ("sendMethod", "2"),
+            ("fallBackMethod", "1"),
+            ("switchTTL", "2"),
+            ("primaryLineNumber", "1000"),
+            ("secondaryLineNumber", "2000"),
+            ("sourceUrl", "https://example.com"),
+            ("sourceName", "Example"),
+            ("voiceMessage", "$token"),
+            ("textMessage", "%token"),
+            ("apiKey", "child"),
+        ],
+    );
+    service
+        .delete_template(7)
+        .sub_account_local_id("12")
+        .await
+        .unwrap();
+    stub.assert_post("verify/deletetemplate", &[("id", "7"), ("localId", "12")]);
+}
+
+#[tokio::test]
+async fn incomplete_sends_preserve_only_usable_ids_and_do_not_log_them() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[
+        {"messageid":"88888881","message":"private"},
+        {"messageid":0},
+        {"messageid":88888882,"cost":"invalid"},
+        {"messageid":-5},
+        {"messageid":"invalid"},
+        [88888883]]}"#,
+    )
+    .await;
+    let c = stub.client();
+    let targets = ["0911", "0912", "0913", "0914", "0915", "0916"];
+    let err = c.sms().send(targets, "text").await.unwrap_err();
+    assert!(!err.is_retryable());
+    let shown = format!("{err:?} {err}");
+    assert!(!shown.contains("8888888") && !shown.contains("private"));
+    let Error::UnconfirmedSend {
+        method,
+        message_ids,
+    } = err
+    else {
+        panic!("expected partial receipt")
+    };
+    assert_eq!(method, "send");
+    assert_eq!(message_ids, [88888881, 88888882]);
+    let err = c
+        .verify()
+        .lookup("0912", "Login", "1234")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::UnconfirmedSend {method:"lookup",message_ids} if message_ids==[88888881,88888882])
     );
 }
 
@@ -840,6 +1205,44 @@ async fn quoted_status_and_null_message_still_check_http_and_api_status() {
             Err(Error::Decode { .. })
         ));
     }
+}
+
+#[tokio::test]
+async fn lookup_accepts_an_existing_underscore_name_but_keeps_token_rules() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":{"messageid":17}}"#,
+    )
+    .await;
+    let c = stub.client();
+    assert_eq!(
+        c.verify()
+            .lookup("0912", "Old_OTP", "1234")
+            .await
+            .unwrap()
+            .message_id,
+        17
+    );
+    stub.assert_post(
+        "verify/lookup",
+        &[
+            ("template", "Old_OTP"),
+            ("receptor", "0912"),
+            ("token", "1234"),
+        ],
+    );
+    for (name, token) in [
+        ("", "123"),
+        ("Bad Name", "123"),
+        ("bad\nname", "123"),
+        ("Good", "1_2"),
+    ] {
+        assert!(matches!(
+            c.verify().lookup("0912", name, token).await,
+            Err(Error::InvalidParameter { .. })
+        ));
+    }
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
 }
 
 #[cfg(feature = "call")]

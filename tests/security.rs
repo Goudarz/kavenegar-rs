@@ -327,6 +327,52 @@ async fn invalid_numbers_are_never_quoted_in_logs() {
     assert!(!rendered.chars().any(char::is_control));
 }
 
+#[cfg(feature = "verify")]
+#[tokio::test]
+async fn otp_and_sub_account_secrets_stay_out_of_diagnostics() {
+    for secret in ["456789", "second-token", "child-key"] {
+        let body = format!(r#"{{"return":{{"status":431,"message":"bad {secret}"}}}}"#);
+        let (base, _) = raw_server(http_response("200 OK", &body)).await;
+        let c = client_for(&base);
+        let err = if secret == "child-key" {
+            c.verify()
+                .templates()
+                .sub_account_api_key(secret)
+                .await
+                .unwrap_err()
+        } else {
+            c.verify()
+                .lookup("09123456789", "otp", "456789")
+                .token10("second-token")
+                .await
+                .unwrap_err()
+        };
+        let Error::Api(api) = err else {
+            panic!("expected API failure")
+        };
+        assert_eq!(api.message(), "[REDACTED]");
+    }
+
+    let (base, _) = raw_server(http_response("502 Bad Gateway", "private")).await;
+    let c = Kavenegar::builder(KEY)
+        .base_url(base)
+        .diagnostic_bodies(true)
+        .build()
+        .unwrap();
+    let lookup = c.verify().lookup("09123456789", "otp", "456789");
+    assert!(!format!("{lookup:?}").contains("09123456789"));
+    for err in [
+        lookup.await.unwrap_err(),
+        c.verify()
+            .templates()
+            .sub_account_api_key("child-key")
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(err, Error::UnexpectedStatus { body, .. } if body.is_empty()));
+    }
+}
+
 #[tokio::test]
 async fn optional_diagnostic_excerpts_are_bounded_and_omitted_from_debug() {
     let body = format!("private{}", "ش".repeat(2000));
@@ -504,6 +550,25 @@ fn ambiguous_origin_syntax_is_rejected() {
             Err(Error::InvalidParameter { .. })
         ));
     }
+}
+
+#[cfg(feature = "verify")]
+#[tokio::test]
+async fn verification_messages_stay_private_even_for_partial_echoes() {
+    let (base, _) = raw_server(http_response(
+        "200 OK",
+        r#"{"return":{"status":431,"message":"partial 456"}}"#,
+    ))
+    .await;
+    let err = client_for(&base)
+        .verify()
+        .lookup("0912", "Login", "123456")
+        .await
+        .unwrap_err();
+    let Error::Api(api) = err else {
+        panic!("expected API error")
+    };
+    assert_eq!(api.message(), "[REDACTED]");
 }
 
 #[tokio::test]

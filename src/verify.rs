@@ -37,32 +37,46 @@ impl std::fmt::Debug for SubAccount {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SubAccount")
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
-            .field("local_id", &self.local_id)
+            .field("has_local_id", &self.local_id.is_some())
             .finish()
     }
 }
 
 impl SubAccount {
-    fn push_into(self, params: &mut Vec<(&'static str, String)>) {
+    fn push_into(self, params: &mut Vec<(&'static str, String)>) -> Result<()> {
+        if self.api_key.is_some() && self.local_id.is_some() {
+            return Err(Error::invalid(
+                "sub_account",
+                "choose one child selector, either an API key or a local ID",
+            ));
+        }
         if let Some(api_key) = self.api_key {
+            check::api_key("sub_account_api_key", &api_key)?;
             params.push(("apiKey", api_key));
         }
         if let Some(local_id) = self.local_id {
+            if local_id.trim().is_empty() || local_id.contains(char::is_control) {
+                return Err(Error::invalid(
+                    "sub_account_local_id",
+                    "use a non-empty ID without control characters",
+                ));
+            }
             params.push(("localId", local_id));
         }
+        Ok(())
     }
 }
 
 /// Generates the sub-account selectors shared by every template builder.
 macro_rules! sub_account_methods {
     () => {
-        /// Targets a sub-account's templates, named by that account's API key.
+        /// Targets a child by API key. Use only one child selector.
         pub fn sub_account_api_key(mut self, api_key: impl Into<String>) -> Self {
             self.sub.api_key = Some(api_key.into());
             self
         }
 
-        /// Targets a sub-account's templates, named by its local id.
+        /// Targets a child by local ID. Use only one child selector.
         pub fn sub_account_local_id(mut self, local_id: impl Into<String>) -> Self {
             self.sub.local_id = Some(local_id.into());
             self
@@ -82,6 +96,7 @@ impl<'a> VerifyService<'a> {
     }
 
     /// Sends a templated message, substituting `%token` with `token`.
+    /// Existing names may contain underscores. New names may not.
     ///
     /// ```no_run
     /// # async fn run(client: kavenegar::Kavenegar) -> Result<(), kavenegar::Error> {
@@ -133,7 +148,7 @@ impl<'a> VerifyService<'a> {
         }
     }
 
-    /// Creates a template.
+    /// Creates a template. Set both `source_url` and `source_name` before awaiting.
     ///
     /// The name must be English, without spaces or underscores, and the body
     /// must contain `%token`. A new template starts in review; check
@@ -145,6 +160,8 @@ impl<'a> VerifyService<'a> {
     /// let template = client
     ///     .verify()
     ///     .add_template("LoginOtp", SourceType::Website, SendMethod::Sms)
+    ///     .source_url("https://example.com")
+    ///     .source_name("Example")
     ///     .text_message("کد ورود شما %token است")
     ///     .await?;
     /// # Ok(())
@@ -239,9 +256,10 @@ impl<'a> IntoFuture for TemplateListBuilder<'a> {
         Box::pin(async move {
             let mut params = Vec::new();
             if let Some(page) = self.page {
+                check::positive("page", page)?;
                 params.push(("page", page.to_string()));
             }
-            self.sub.push_into(&mut params);
+            self.sub.push_into(&mut params)?;
             self.client
                 .call_page(Verb::Post, MODULE, "templatelist", params)
                 .await
@@ -268,8 +286,8 @@ impl<'a> IntoFuture for GetTemplateBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            let mut params = vec![("id", self.id.to_string())];
-            self.sub.push_into(&mut params);
+            let mut params = vec![("id", template_id(self.id)?)];
+            self.sub.push_into(&mut params)?;
             self.client
                 .call_one(Verb::Post, MODULE, "gettemplate", params)
                 .await
@@ -296,8 +314,8 @@ impl<'a> IntoFuture for DeleteTemplateBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            let mut params = vec![("id", self.id.to_string())];
-            self.sub.push_into(&mut params);
+            let mut params = vec![("id", template_id(self.id)?)];
+            self.sub.push_into(&mut params)?;
             self.client
                 .call_discard(Verb::Post, MODULE, "deletetemplate", params)
                 .await
@@ -331,11 +349,8 @@ pub struct LookupBuilder<'a> {
 impl std::fmt::Debug for LookupBuilder<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LookupBuilder")
-            .field("receptor", &self.receptor)
-            .field("template", &self.template)
             .field("tokens", &"<redacted>")
             .field("channel", &self.channel)
-            .field("tag", &self.tag)
             .finish_non_exhaustive()
     }
 }
@@ -367,11 +382,8 @@ impl<'a> LookupBuilder<'a> {
 
     /// Delivers the token over a voice call instead of an SMS.
     ///
-    /// A voice call can only read out a numeric token; Kavenegar rejects
-    /// anything else with [`ApiStatus::TokenNotDialable`]. A landline
+    /// Use ASCII digits for the primary token when requesting a call. A landline
     /// recipient always gets a call, whatever this is set to.
-    ///
-    /// [`ApiStatus::TokenNotDialable`]: crate::ApiStatus::TokenNotDialable
     pub fn channel(mut self, channel: VerifyChannel) -> Self {
         self.channel = Some(channel);
         self
@@ -388,13 +400,16 @@ impl<'a> LookupBuilder<'a> {
         if let Some(tag) = &self.tag {
             check::tag(tag)?;
         }
-        if self.template.trim().is_empty() {
-            return Err(Error::invalid("template", "must not be empty"));
-        }
-        if self.token.trim().is_empty() {
-            return Err(Error::invalid("token", "must not be empty"));
-        }
+        check_existing_name("template", &self.template)?;
         check_token("token", &self.token, 0)?;
+        if self.channel == Some(VerifyChannel::Call)
+            && !self.token.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(Error::invalid(
+                "token",
+                "voice verification requires ASCII digits",
+            ));
+        }
         if let Some(v) = &self.token2 {
             check_token("token2", v, 0)?;
         }
@@ -463,7 +478,13 @@ const MAX_TOKEN_CHARS: usize = 100;
 /// `token`, `token2` and `token3` may not contain spaces at all; `token10`
 /// and `token20` allow a fixed number of them.
 fn check_token(parameter: &'static str, value: &str, max_spaces: usize) -> Result<()> {
-    if value.chars().count() > MAX_TOKEN_CHARS {
+    if value.trim().is_empty() || value.contains(char::is_control) {
+        return Err(Error::invalid(
+            parameter,
+            "use a non-empty token without control characters",
+        ));
+    }
+    if value.chars().nth(MAX_TOKEN_CHARS).is_some() {
         return Err(Error::invalid(
             parameter,
             format!("must be at most {MAX_TOKEN_CHARS} characters"),
@@ -585,7 +606,6 @@ impl FallbackMethod {
 /// Builds a call to `verify/addtemplate` or `verify/updatetemplate`.
 ///
 /// Await it to create or replace the template.
-#[derive(Debug)]
 #[must_use = "the template is only saved when the builder is awaited"]
 pub struct TemplateBuilder<'a> {
     client: &'a Kavenegar,
@@ -603,6 +623,75 @@ pub struct TemplateBuilder<'a> {
     text_message: Option<String>,
     voice_message: Option<String>,
     sub: SubAccount,
+}
+
+impl std::fmt::Debug for TemplateBuilder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TemplateBuilder")
+            .field("method", &self.method)
+            .field("id", &self.id)
+            .field("send_method", &self.send_method)
+            .finish_non_exhaustive()
+    }
+}
+
+fn template_id(id: i64) -> Result<String> {
+    if id <= 0 {
+        return Err(Error::invalid("template_id", "must be positive"));
+    }
+    Ok(id.to_string())
+}
+
+// The naming restrictions for new templates do not invalidate old references.
+fn check_existing_name(parameter: &'static str, name: &str) -> Result<()> {
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_graphic()) {
+        return Err(Error::invalid(
+            parameter,
+            "use a non-empty English name without spaces",
+        ));
+    }
+    Ok(())
+}
+
+fn check_name(parameter: &'static str, name: &str) -> Result<()> {
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_graphic() && c != b'_') {
+        return Err(Error::invalid(
+            parameter,
+            "use a non-empty English name without spaces or underscores",
+        ));
+    }
+    Ok(())
+}
+
+/// A secondary token cannot replace the primary token. Check every
+/// numbered substitution even if the primary token appeared first.
+fn check_placeholders(parameter: &'static str, body: &str, voice: bool) -> Result<()> {
+    let mut primary = false;
+    for marker in ["%token", "$token"] {
+        if marker == "$token" && !voice {
+            continue;
+        }
+        for (start, _) in body.match_indices(marker) {
+            let suffix = &body[start + marker.len()..];
+            let end = suffix.bytes().take_while(u8::is_ascii_alphanumeric).count();
+            match &suffix[..end] {
+                "" => primary = true,
+                "2" | "3" | "10" | "20" => {}
+                _ => return Err(Error::invalid(parameter, "invalid token suffix")),
+            }
+        }
+    }
+    if !primary {
+        return Err(Error::invalid(
+            parameter,
+            if voice {
+                "must contain `%token` or `$token`"
+            } else {
+                "must contain `%token`"
+            },
+        ));
+    }
+    Ok(())
 }
 
 impl<'a> TemplateBuilder<'a> {
@@ -684,19 +773,34 @@ impl<'a> TemplateBuilder<'a> {
     sub_account_methods!();
 
     fn into_params(self) -> Result<TemplateRequest<'a>> {
-        // Kavenegar rejects these outright, so catch them here rather than
-        // spending a request to be told.
-        if self.name.trim().is_empty() {
-            return Err(Error::invalid("name", "must not be empty"));
+        check_name("name", &self.name)?;
+        if let Some(line) = &self.primary_line_number {
+            check::number("primary_line_number", line)?;
         }
-        if !self.name.is_ascii() {
-            return Err(Error::invalid("name", "must be English"));
+        if let Some(line) = &self.secondary_line_number {
+            check::number("secondary_line_number", line)?;
         }
-        if self.name.contains(char::is_whitespace) || self.name.contains('_') {
-            return Err(Error::invalid(
-                "name",
-                "must not contain spaces or underscores",
-            ));
+        if self.method == "addtemplate" {
+            if self
+                .source_url
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+            {
+                return Err(Error::invalid(
+                    "source_url",
+                    "required when creating a template",
+                ));
+            }
+            if self
+                .source_name
+                .as_deref()
+                .is_none_or(|v| v.trim().is_empty())
+            {
+                return Err(Error::invalid(
+                    "source_name",
+                    "required when creating a template",
+                ));
+            }
         }
         if let Some(ttl) = self.switch_ttl
             && !(1..=5).contains(&ttl)
@@ -709,30 +813,18 @@ impl<'a> TemplateBuilder<'a> {
         let call_used = self.send_method == SendMethod::Call || fallback == FallbackMethod::Call;
 
         if sms_used {
-            match self.text_message.as_deref() {
-                None => return Err(Error::invalid("text_message", "required for SMS delivery")),
-                Some(body) if !body.contains("%token") => {
-                    return Err(Error::invalid("text_message", "must contain `%token`"));
-                }
-                Some(_) => {}
-            }
+            let body = self
+                .text_message
+                .as_deref()
+                .ok_or_else(|| Error::invalid("text_message", "required for SMS delivery"))?;
+            check_placeholders("text_message", body, false)?;
         }
         if call_used {
-            match self.voice_message.as_deref() {
-                None => {
-                    return Err(Error::invalid(
-                        "voice_message",
-                        "required for voice delivery",
-                    ));
-                }
-                Some(body) if !(body.contains("%token") || body.contains("$token")) => {
-                    return Err(Error::invalid(
-                        "voice_message",
-                        "must contain `%token` or `$token`",
-                    ));
-                }
-                Some(_) => {}
-            }
+            let body = self
+                .voice_message
+                .as_deref()
+                .ok_or_else(|| Error::invalid("voice_message", "required for voice delivery"))?;
+            check_placeholders("voice_message", body, true)?;
         }
 
         let mut params = vec![
@@ -741,7 +833,7 @@ impl<'a> TemplateBuilder<'a> {
             ("sendMethod", self.send_method.code().to_owned()),
         ];
         if let Some(id) = self.id {
-            params.push(("templateId", id.to_string()));
+            params.push(("templateId", template_id(id)?));
         }
         if let Some(fallback) = self.fallback_method {
             params.push(("fallBackMethod", fallback.code().to_owned()));
@@ -767,7 +859,7 @@ impl<'a> TemplateBuilder<'a> {
         if let Some(v) = self.voice_message {
             params.push(("voiceMessage", v));
         }
-        self.sub.push_into(&mut params);
+        self.sub.push_into(&mut params)?;
         Ok((self.client, self.method, params))
     }
 }
@@ -785,7 +877,6 @@ impl<'a> IntoFuture for TemplateBuilder<'a> {
 }
 
 /// Builds a call to `verify/clonetemplate`. Await it to copy the template.
-#[derive(Debug)]
 #[must_use = "the template is only copied when the builder is awaited"]
 pub struct CloneTemplateBuilder<'a> {
     client: &'a Kavenegar,
@@ -811,9 +902,7 @@ impl<'a> CloneTemplateBuilder<'a> {
     sub_account_methods!();
 
     fn into_params(self) -> Result<(&'a Kavenegar, Vec<(&'static str, String)>)> {
-        if self.new_name.trim().is_empty() {
-            return Err(Error::invalid("new_name", "must not be empty"));
-        }
+        check_name("new_name", &self.new_name)?;
         if self.source_id.is_none() && self.source_name.is_none() {
             return Err(Error::invalid(
                 "source",
@@ -823,12 +912,12 @@ impl<'a> CloneTemplateBuilder<'a> {
 
         let mut params = vec![("newTemplateName", self.new_name)];
         if let Some(id) = self.source_id {
-            params.push(("sourceTemplateId", id.to_string()));
-        }
-        if let Some(name) = self.source_name {
+            params.push(("sourceTemplateId", template_id(id)?));
+        } else if let Some(name) = self.source_name {
+            check_existing_name("source_name", &name)?;
             params.push(("sourceTemplateName", name));
         }
-        self.sub.push_into(&mut params);
+        self.sub.push_into(&mut params)?;
         Ok((self.client, params))
     }
 }
@@ -854,11 +943,11 @@ impl<'a> IntoFuture for CloneTemplateBuilder<'a> {
 /// send numbers as strings, and clone returns only `id` and `name`. Each field
 /// accepts every documented spelling, and fields an endpoint does not send
 /// are left empty.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct Template {
     /// The template's numeric identifier.
-    #[serde(default, alias = "templateid", deserialize_with = "lenient_i64")]
+    #[serde(alias = "templateid", deserialize_with = "crate::de::required_i64")]
     pub id: i64,
     /// The name passed to [`VerifyService::lookup`].
     #[serde(default, deserialize_with = "lenient_string")]
@@ -968,12 +1057,14 @@ impl Template {
     }
 }
 
+private_debug!(CloneTemplateBuilder<'_>, Template);
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn client() -> Kavenegar {
-        Kavenegar::new("test-key")
+        crate::client::local_test_client()
     }
 
     #[test]
@@ -1075,6 +1166,17 @@ mod tests {
         assert_eq!(check(base().token10("a b c d e f g")), Err("token10"));
         assert_eq!(check(base().token20("a b c d e f g h i")), Ok(()));
         assert_eq!(check(base().token20("a b c d e f g h i j")), Err("token20"));
+    }
+
+    #[test]
+    fn template_checks_all_substitutions() {
+        assert!(
+            check_placeholders("sms", "%token %token2 %token3 %token10 %token20", false).is_ok()
+        );
+        assert!(check_placeholders("sms", "%token %token4", false).is_err());
+        assert!(check_placeholders("sms", "%token20", false).is_err());
+        assert!(check_placeholders("voice", "$token و %token2", true).is_ok());
+        assert!(check_placeholders("voice", "$token و $token01", true).is_err());
     }
 
     #[test]
