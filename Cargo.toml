@@ -1,6 +1,6 @@
 [package]
 name = "kavenegar"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Goudarz Jafari <hi@goudarzjafari.com>"]
@@ -10,7 +10,7 @@ repository = "https://github.com/goudarz/kavenegar-rs"
 license = "MIT"
 keywords = ["kavenegar", "sms", "otp", "iran", "api-client"]
 categories = ["api-bindings", "asynchronous", "web-programming::http-client"]
-exclude = [".github/", "*.log", "RELEASE_NOTES.md", "deny.toml"]
+exclude = [".github/", "*.log", ".env", ".env.*", "RELEASE_NOTES.md", "REVIEW.fa.md", "deny.toml"]
 
 [dependencies]
 # Responses are read as bytes and parsed with serde_json directly, so
@@ -22,8 +22,13 @@ reqwest = { version = "0.13.5", default-features = false, features = [
     "system-proxy",
 ] }
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = { version = "1.0.154", features = ["raw_value"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 thiserror = "2.0.21"
+# Parse the configured origin ourselves and require the RUSTSEC-2026-0592 fix
+# even when the application resolves reqwest with an older lockfile.
+url = "2.5.9"
+# Wipe long-lived key buffers on drop. Temporary transport copies may remain.
+zeroize = { version = "1.9.1", features = ["alloc"] }
 
 [dev-dependencies]
 # Only the send_otp example uses it, to show a code drawn from the OS's
@@ -41,7 +46,7 @@ tokio = { version = "1.54.1", features = [
 [features]
 default = ["rustls-tls", "full"]
 
-# Every service. This is what you get by default.
+# All standard messaging services.
 full = ["sms", "verify", "call", "account", "line", "media", "utils"]
 
 # Sending messages, and querying their status and history.
@@ -63,6 +68,30 @@ utils = []
 rustls-tls = ["reqwest/rustls"]
 # TLS backed by the platform's native stack (schannel/Secure Transport/OpenSSL).
 native-tls = ["reqwest/native-tls"]
+
+[[example]]
+name = "diagnose"
+required-features = ["account", "utils", "verify", "sms", "media"]
+
+[[example]]
+name = "send_sms"
+required-features = ["sms"]
+
+[[example]]
+name = "send_otp"
+required-features = ["verify", "sms"]
+
+[[test]]
+name = "api"
+required-features = ["sms", "verify", "account", "media", "line"]
+
+[[test]]
+name = "live"
+required-features = ["sms", "verify", "account", "utils"]
+
+[[test]]
+name = "security"
+required-features = ["sms"]
 
 [package.metadata.docs.rs]
 all-features = true

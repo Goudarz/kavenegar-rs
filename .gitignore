@@ -1,2 +1,7 @@
 /target
 /RELEASE_NOTES.md
+.env
+.env.*
+!.env.example
+*.log
+/REVIEW.fa.md
