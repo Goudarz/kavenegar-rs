@@ -9,8 +9,7 @@ on:
     # A dependency can pick up an advisory without this repo changing at all.
     - cron: "0 6 * * 1"
 
-# Least privilege: every job can read the code and nothing else, unless it
-# asks for more below.
+# All jobs, including scheduled audits, only need read access.
 permissions:
   contents: read
 
@@ -40,12 +39,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo test --no-default-features --features full,${{ matrix.tls }} --all-targets
-      - run: cargo test --no-default-features --features full,${{ matrix.tls }} --doc
+      - run: cargo test --locked --no-default-features --features full,customers,${{ matrix.tls }} --all-targets
+      - run: cargo test --locked --no-default-features --features full,customers,${{ matrix.tls }} --doc
 
   lint:
     name: fmt + clippy
@@ -55,13 +54,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-features --all-targets
+      - run: cargo clippy --locked --all-features --all-targets -- -D warnings
 
   features:
     name: feature ${{ matrix.features }}
@@ -78,6 +77,8 @@ jobs:
           - verify,rustls-tls
           - call,rustls-tls
           - account,rustls-tls
+          - customers,rustls-tls
+          - full
           - line,rustls-tls
           - media,rustls-tls
           - utils,rustls-tls
@@ -87,12 +88,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo clippy --no-default-features --features ${{ matrix.features }} --lib
+      - run: cargo clippy --locked --no-default-features --features ${{ matrix.features }} --all-targets -- -D warnings
+      - if: matrix.features == 'full'
+        run: cargo test --locked --no-default-features --features full --lib --test api --test security
 
   msrv:
     name: minimum supported Rust version
@@ -102,11 +105,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.88.0"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo check --all-features --all-targets
+      - run: cargo check --locked --all-features --all-targets
 
   docs:
     name: docs.rs build
@@ -118,29 +121,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo doc --all-features --no-deps
+      - run: cargo doc --locked --all-features --no-deps
 
   audit:
     name: security advisories
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # The action reports findings as a check run, and on scheduled runs as an
-    # issue, so it needs those two scopes on top of reading the code.
-    permissions:
-      contents: read
-      checks: write
-      issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+      - uses: rustsec/actions/cargo-audit-install@1d0b89e904527e962e0423d2add11ea2208817bc
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          version: "0.22.2"
+      - run: cargo audit --deny warnings
 
   deny:
     name: cargo-deny (${{ matrix.checks }})
@@ -154,8 +152,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
+          arguments: --all-features --locked
           command: check ${{ matrix.checks }}
 
   package:
@@ -166,8 +165,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo publish --dry-run
+      - run: cargo publish --locked --dry-run
