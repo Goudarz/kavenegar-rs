@@ -7,7 +7,94 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 While the version stays below `1.0.0`, a minor bump (`0.1` → `0.2`) may contain
 breaking changes; patch bumps never do.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- `ClientBuilder::send_limit` caps attempted recipients per fixed window
+  across clones. `BlockedState::is_confirmed_clear` requires an explicit
+  negative block result.
+- The opt-in `customers` feature supports the eight `client/*` operations for
+  master accounts. The default `full` feature continues to cover the standard
+  messaging services. See the [customer guide](README.md#customer-accounts).
+- Recover validated keys from incomplete customer responses through
+  `IncompleteCustomer`. For lists, `IncompleteCustomerList` includes complete
+  records, rejected positions and recoverable keys indexed by original row.
+- Name 18 additional administration and template errors in `ApiStatus`.
+  `CancellationReason` maps the 18 separate codes in table 4 of the REST guide.
+
+### Security
+
+- Withhold error text and diagnostic bodies for all verification requests.
+  Use JSON only and reject malformed record shapes. Limit form input,
+  omit raw transport errors and zeroize
+  stored key buffers. Disable automatic referrers and decompression.
+
+- Require `url >= 2.5.9` and `serde_json >= 1.0.157` to resolve
+  [#1](https://github.com/Goudarz/kavenegar-rs/issues/1),
+  [#3](https://github.com/Goudarz/kavenegar-rs/issues/3),
+  [#4](https://github.com/Goudarz/kavenegar-rs/issues/4) and
+  [#5](https://github.com/Goudarz/kavenegar-rs/issues/5).
+  Replace the yanked `pin-project-lite` lockfile entry.
+- Keep API error messages and diagnostic payloads out of formatted errors.
+  Remove rejected values from serde error sources and hide personal fields
+  in `Message` debug output.
+- Reject credentials in base URLs and bypass automatic proxies for local
+  HTTP. Limit collection of oversized request iterators and response lists.
+- Suppress diagnostic bodies and provider error text for all customer
+  operations. Hide child credentials in debug output, discard password
+  hashes and disable reqwest retries on the built-in client.
+- Replace the retired RustSec action with a read-only audit. Workflow failures
+  now appear in Actions without opening public issues.
+
+### Migration from 0.1 to 0.2
+
+- Check each SMS against 1,800 characters. Use `.domestic_messenger()` for
+  text-only domestic messenger lines up to 4,000 characters. An attached
+  media ID implies this limit. For explicit message types without a routing
+  policy, a specified sender must be a 3000 line.
+- Use distinct local IDs per send and nonnegative scheduled dates. Partial
+  receipt sets now return `Error::UnconfirmedSend` with the available
+  `message_ids`. Check their status before resending.
+- Block results are matched in request order, accepting equivalent Iranian
+  mobile prefixes. Check the original line if `IncompleteBlockResults`
+  returns unverified records. Validate media signatures before upload.
+- Built-in HTTPS clients require a TLS feature at construction. The local
+  limit for TTS text is 1,800 Unicode scalar values.
+- Error bodies are empty by default. Use `diagnostic_bodies(true)` only for
+  private diagnostics. See [SECURITY.md](SECURITY.md) for exclusions.
+  Use `ApiError::message()` for explicit access to the sanitized server text.
+- Set `source_url` and `source_name` when adding a template. Supply each
+  required primary placeholder and use positive page numbers and sizes.
+- Use bare JPEG, GIF or MP4 file names for uploads. `MediaStatus` now
+  serializes as its numeric API code. Only 0 and 1 are valid numeric booleans.
+- Supply a GUID for media references. Provide a positive template ID, use
+  only one child selector per template call and use documented token suffixes.
+  Explicit voice lookups require an ASCII numeric primary token.
+- `inbox_paged` now always supplies the required `isread` parameter. The
+  default fetches unread items and marks them read. Use `already_read()`
+  to fetch previously read messages.
+- Explicit report ranges are capped at 24 hours, or 48 hours for `inbox_paged`.
+- `MessageStatus::Invalid` no longer counts as a final delivery failure.
+  `Error::UnconfirmedSend` flags missing or unusable send receipts.
+  Check delivery before resending. Missing account balances, server timestamps
+  and template IDs now produce decode errors.
+- Empty account updates and invalid toggles fail locally. Repeated settings
+  use the last value. Voice-call identifiers cannot contain commas or controls.
+
+### Fixed
+
+- Read quoted integer API statuses and null response messages.
+- Decode `9999/12/31` with or without a midnight time as no customer expiry.
+- Return `UnconfirmedUpload` if an upload reports success without a usable
+  media GUID. Check the media list before uploading the same file again.
+- Missing, null and blank block reasons all map to `BlockReason::Unknown`,
+  so they never imply permission to remove the block.
+- A non-2xx HTTP status with a success envelope fails. Missing API status,
+  malformed UTF-8 and bad single-record arrays no longer yield misleading results.
+- HTTP 408 and 429 count as transient. Pagination stops on invalid or
+  unrepresentable page numbers and handles large media totals without overflow.
+- Feature-specific examples and integration tests declare their prerequisites.
 
 ## [0.1.0] - 2026-10-27
 
@@ -82,5 +169,5 @@ Initial release. Covers all 32 endpoints documented at
 - Per-service Cargo features (`sms`, `verify`, `call`, `account`, `line`,
   `media`, `utils`, and `full`), plus `rustls-tls` (default) and `native-tls`.
 
-[Unreleased]: https://github.com/goudarz/kavenegar-rs/compare/v0.1.0...HEAD
+[0.2.0]: https://github.com/goudarz/kavenegar-rs/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/goudarz/kavenegar-rs/releases/tag/v0.1.0

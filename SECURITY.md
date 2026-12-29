@@ -19,169 +19,156 @@ security fixes.
 ## Threat model
 
 This crate is an HTTP client. It holds a credential, talks to one remote
-service over TLS, and parses that service's replies. The security properties
-below follow from that, and each is covered by a test in
-[`tests/security.rs`](tests/security.rs).
+service over TLS, and parses that service's replies. The client limits what it
+sends, what it accepts and what it includes in error reports. See the
+[security tests](tests/security.rs) and [API tests](tests/api.rs).
 
-### The API key is the asset
+## Transport and credentials
 
-Kavenegar authenticates by putting the API key **in the URL path**:
+Kavenegar places the API key in the URL path. Use only a trusted API root.
+The built-in HTTP client requires TLS 1.2 or newer for HTTPS and never follows
+redirects. Without a TLS feature, building a built-in HTTPS client fails. Plain HTTP is limited to loopback IPs and `localhost` for local
+tests. Automatic proxies are disabled on that path. Only run local tests on
+a trusted machine with working localhost resolution and synthetic keys.
+The built-in client disables automatic decompression and referrer generation.
+It omits the library version from its user agent. Requests include
+`Cache-Control: no-store`. This directive cannot prevent URL logging.
 
-```text
-https://api.kavenegar.com/v1/{API-KEY}/sms/send.json
-```
+The builder validates the API key as a path segment. It rejects URL credentials,
+queries, fragments and ambiguous whitespace. It uses the parsed URL's scheme
+to set HTTPS-only mode. Debug output omits the key and the supplied base URL.
 
-That design decision is the source of most of the risk here, because a URL
-travels further than a header does. The crate therefore:
+A custom `reqwest::Client` supplied through `ClientBuilder::http_client` keeps
+its own settings. Disable redirects with `reqwest::redirect::Policy::none()`
+and request retries with `reqwest::retry::never()`,
+require TLS 1.2 or later, configure timeouts and check your proxy settings.
+The client cannot protect a URL logged by HTTP tracing, an application,
+a TLS-terminating proxy or the remote service. Restrict access to those logs.
 
-- **Never lets the URL reach an error message.** `reqwest` embeds the request
-  URL in its own errors, so passing those through would write the key into any
-  log that formats the error. Transport failures are re-wrapped as
-  [`TransportError`], which keeps the diagnosis (timeout, refused connection,
-  TLS failure) and drops the URL.
-- **Redacts the key from response bodies** kept for diagnostics, in case the
-  server ever echoes it back.
-- **Redacts the key in `Debug`** for both `Kavenegar` and `ClientBuilder`.
-- **Validates the key's characters.** The key is placed in the URL path
-  verbatim, so whitespace (a trailing newline from a secrets file), `/`, `?`,
-  `#` or `%` would silently change which URL is requested. Such keys are
-  rejected when the client is built, without echoing the key.
-- **Requires TLS 1.2 or newer, and HTTPS only.** rustls never offers older
-  versions; the platform stack (`native-tls`) might, so the floor is set
-  explicitly. Once the base URL is HTTPS the client also refuses to send any
-  request over plain HTTP.
-- **Refuses plain HTTP** to any non-loopback host, so the key cannot be sent
-  in clear text by a misconfigured `base_url`. Loopback stays allowed so local
-  mock servers work.
-- **Does not follow redirects.** A `Location` header would otherwise hand the
-  path — and the key in it — to a host of the server's choosing. This applies
-  to the client the crate builds; a client you supply through
-  `ClientBuilder::http_client` is used as-is, so configure it with
-  `redirect::Policy::none()` yourself.
+## Logs and personal data
 
-What this crate cannot do for you: the key is still in the URL on the wire
-inside the TLS session, and it will appear in Kavenegar's own server logs and
-in any proxy you configure. Treat a corporate TLS-terminating proxy as a party
-that learns your key.
+- Transport errors expose a category without the original URL or lower-level
+  error text. JSON decoder errors retain the position without rejected values.
+- Formatting `Error` or `ApiError` omits the server message and response body.
+  `ApiError::message()` returns `[REDACTED]` for all verification requests and
+  an empty string for customer operations. Other messages are screened for
+  literal API key echoes, capped at 512 characters and stripped of control,
+  line separator and bidirectional formatting characters.
+- Error body fields are empty by default. `ClientBuilder::diagnostic_bodies(true)`
+  opts in to a UTF-8 excerpt of at most 2,048 bytes plus a length marker.
+  The client checks for a literal key before truncation and never keeps
+  excerpts for verification or customer operations. Encoded secrets,
+  numbers and message contents may still appear in other diagnostics.
+  Keep them private and remove them when the investigation ends.
+- Debug formatting hides sensitive fields in messages, templates, account
+  records, media and blocked numbers. Public fields and serialized data may
+  still contain personal information. Avoid logging complete responses.
+  Use fabricated examples in public reports.
 
-### Abuse through your own users: SMS pumping
+## Customer administration
 
-Kavenegar takes recipient lists as comma-separated text. An application that
-passes a phone number typed by an end user straight into `send` or `lookup`
-would let that user enter `"0912…,0913…,…"` and turn one request into up to
-200 sends billed to the application's account — the attack known as SMS
-pumping or toll fraud. Every phone and line number is therefore checked to be
-plain ASCII digits with an optional leading `+` before anything is sent.
+Only enable `customers` on trusted backends that need master access. Cargo
+features can be unified across dependencies. Enforce authorization in the
+application for each operation and ensure the child belongs to the caller.
+Keep the master credential separate from ordinary messaging credentials.
 
-This closes the injection; it does not rate-limit. Throttle OTP requests per
-user and per IP in your application as well.
+Customer requests put passwords and child keys in the POST form. HTTPS
+protects them in transit. Disable body capture in request tracing. Customer
+records hide their contents in `Debug`, skip the password hash during decoding
+and expose the key only through `Customer::api_key()`. These are logging
+protections. Credentials still exist in process memory. API error messages
+and diagnostic excerpts are omitted even for `client/list`.
 
-### Secrets and personal data in `Debug` output
+After HTTP and API success, an unreadable customer record can still hold
+a valid credential. `Error::IncompleteCustomer` exposes it through
+`key.api_key()`. Save it securely and verify the customer identity before use.
+The client rejects ambiguous single-record responses and duplicate key fields.
 
-Besides the client's own key, `Debug` redacts a sub-account's API key on the
-template builders, the token values of a lookup (usually one-time passwords),
-and the recipients and text of `send`, `send_array` and `text_to_speech`,
-showing only counts and lengths. An upload builder shows the file's size, not
-its bytes.
+`Error::IncompleteCustomerList` carries complete accounts, zero-based
+`invalid_indices` and `recovered_keys` paired with their source row indices.
+Never trust row order alone to establish account ownership. The SDK redacts
+the recovered keys in debug output and clears their buffers on drop. Avoid
+logging the values returned by explicit accessors.
 
-### Log injection
+Reconcile credit transfers against account history before retrying. Repeated
+transfers can double-charge. If key rotation times out, check the current key
+by local ID before requesting another rotation. Test with an authorized,
+isolated account before enabling write operations.
 
-Kavenegar's error message (`return.message`) is text from the network that
-ends up in `Display` and therefore in logs. Before it is stored, control
-characters — newlines that could forge extra log entries, ANSI escapes that
-could rewrite a terminal — and Unicode direction overrides become spaces, and
-it is capped at 512 characters.
+## Sending and retries
 
-`Error::Decode`'s `Display` names only the kind and position of the failure.
-A serde message can quote the value it rejected — a phone number, a message
-body — so that full message is reachable only through `source()` or `Debug`.
+Phone and line numbers must contain ASCII digits with an optional leading `+`.
+One input therefore cannot add comma-separated recipients. Voice-call local
+IDs must each be a single nonempty value. Enforce per-account, per-number and
+per-IP rate limits in the application. Bind OTPs to one session, limit attempts,
+expire them promptly and invalidate them after use.
 
-### Retries and duplicates
+`ClientBuilder::send_limit(n, period)` optionally limits attempted recipients
+per fixed window across SMS, verification and calls. Clones share a counter.
+Uncertain outcomes consume allowance. New clients and other processes have
+independent counters. This guard cannot cap account charges or count message
+segments and fallback routes. Enforce shared quotas at the application layer.
 
-`reqwest` 0.13 can retry on its own. Its default, which this crate keeps,
-retries only a request the server explicitly refused before processing it
-(an HTTP/2 `REFUSED_STREAM` or `GOAWAY`), so it cannot duplicate a send.
+A timeout can occur after acceptance. `Error::is_retryable()` signals a
+potentially temporary failure. Before retrying, check delivery and use stable
+`local_ids` where supported. The built-in client disables reqwest's retry
+policy. Missing send receipts are ambiguous. A status of 100 may result from
+an expired lookup window. Neither case establishes that the recipient never
+received the message. A receipt count mismatch or an unusable message ID
+raises `Error::UnconfirmedSend`. Its `message_ids` field retains positive
+IDs for reconciliation. The original recipient positions may be unknown.
+Check delivery before retrying. Keep the IDs out of logs.
 
+Block and existence checks match the line and every recipient, including
+repetitions. Complete Iranian mobile numbers accept local, bare and international
+prefixes. All other identifiers require an exact match. Successful results
+are in request order. `Error::IncompleteBlockResults` retains unverified
+records for investigation. Never use these records to authorize a send.
+Check `is_confirmed_clear()` on success and enforce consent separately.
 
-`Error::is_retryable` reports timeouts as retryable, but a timed-out send may
-already have been accepted. Retrying it can deliver twice and charge twice.
-Attach `local_ids` — Kavenegar refuses to send a repeated local id — before
-retrying a send, and issue a fresh one-time password rather than resending.
+If you configure inbound or delivery callbacks in the panel, handle them in
+your server application. Treat incoming requests as untrusted and reconcile
+important status changes via the authenticated API. A parsed reason code
+does not authenticate a callback.
 
-### Denial of service
+## Response and upload limits
 
-- Response bodies are capped at [`MAX_RESPONSE_BYTES`] (8 MiB) **while
-  streaming**, not by trusting `Content-Length`, so a chunked reply with no
-  declared length cannot exhaust memory.
-- A 30-second overall timeout and a 10-second connect timeout are set by
-  default.
-- Batch-size limits documented by Kavenegar are enforced locally: 200
-  recipients per send, `send_array`, voice call, block or existence check; 50
-  per unblock; 500 message ids per status, select or cancel; and matching
-  array lengths for `send_array`. Uploads over the documented 10 MB (image)
-  or 20 MB (video) limits are refused before they are sent.
+- An HTTP success and a successful `return.status` are both required. Typed
+  API failures are preserved even on HTTP errors. Invalid UTF-8 is rejected.
+- The client enforces an 8 MiB limit while streaming and a separate limit of
+  50,000 records per list during decoding. Single-entry endpoints accept one
+  object or a one-element array. The default total timeout is 30 seconds and
+  the connect timeout is 10 seconds.
+- Batches are collected up to one excess item before validation. Sends and
+  calls accept 200 recipients, unblocks accept 50, message-ID queries accept
+  500 and local-ID queries accept 3,000. Combined parameter values are limited
+  to 8 MiB before form or query encoding. SMS text is limited to 1,800
+  characters, or 4,000 with a media ID or explicit `domestic_messenger()`.
+  Only declare this when all eligible routes are domestic messenger lines.
+- The client requests and decodes JSON only. There is no XML fallback.
+  Records must be objects. Voice calls have a local text limit of 1,800
+  Unicode scalar values, separate from the encoded request size.
+- Uploads require a bare file name of at most 255 bytes, a matching JPEG,
+  GIF or MP4 MIME type and a matching header. MP4 requires an initial `ftyp`
+  box. Images are limited to 10 MiB and videos to 20 MiB. Limit input sizes
+  before buffering files. Validate and scan untrusted uploads separately.
+  The SDK does not inspect full containers, video duration or aspect ratio.
+  A missing or invalid upload GUID returns `Error::UnconfirmedUpload`.
+  Check the media list before retrying.
 
-### Personal data in errors
+## Memory and dependencies
 
-`Error::Decode`, `Error::UnexpectedStatus` and `Error::MissingEntries` retain
-the response body so you can diagnose an API change. **That body routinely
-contains recipient phone numbers, and may contain message text — including a
-one-time password you just sent.**
+The crate forbids unsafe code. It zeroizes its stored API key, decoded customer
+keys and the common response buffer on drop. It clears parameter values after
+encoding. Request URLs, transport buffers, decoded records
+and caller-owned strings can still contain copies. Protect memory dumps and
+use narrowly scoped keys. The crate uses the platform trust configuration and does not pin certificates.
 
-The body is never included in the `Display` output, so `error!("{e}")` is safe.
-It *is* included in `Debug`, so treat `error!("{e:?}")` as a log line
-containing personal data, and apply whatever retention rules you apply to the
-messages themselves.
+The committed lockfile is checked with `cargo audit --deny warnings` and
+`cargo deny --all-features --locked check`. The manifest requires `url` 2.5.9
+and `serde_json` 1.0.157 or newer within their compatible release series.
+Applications should audit their own lockfiles as well.
 
-### Memory safety
-
-- `unsafe_code = "forbid"` at the crate root: this crate contains no `unsafe`.
-- `unwrap`, `expect` and `panic!` are denied in library code. The single
-  documented exception is [`Kavenegar::new`], which panics if the TLS backend
-  fails to start; use `Kavenegar::builder(..).build()` for a `Result` instead.
-- Casts that could truncate or wrap are denied; conversions from
-  network-supplied values use checked arithmetic.
-
-### What is deliberately not done
-
-- **No zeroing of the key in memory.** The key is copied into every request URL
-  by design, so many transient allocations hold it. Zeroing the one stored copy
-  would look reassuring while leaving the others untouched, so it is not done.
-  If your threat model includes memory disclosure, scope the credential at the
-  process level instead.
-- **No certificate pinning.** Kavenegar may rotate certificates without notice,
-  and a pin that breaks in production is worse than none. Supply your own
-  configured [`reqwest::Client`] via `ClientBuilder::http_client` if you want it.
-- **No built-in rate limiting or retry.** [`Error::is_retryable`] tells you
-  whether a retry could plausibly succeed; the backoff policy is yours, because
-  only you know your traffic shape.
-
-## Supply chain
-
-- Dependencies are few and mainstream: `reqwest`, `serde`, `serde_json`,
-  `thiserror`. Only the `reqwest` features actually used are enabled, which
-  keeps `encoding_rs` and `mime` out of the tree.
-- `Cargo.lock` is committed, so CI builds exactly what was reviewed, and
-  Dependabot proposes dependency and action updates weekly.
-- Every GitHub Action is pinned to a full commit SHA, not a movable tag. The
-  workflow token is read-only by default, and checkout does not persist
-  credentials.
-- CI runs [`cargo audit`](https://github.com/RustSec/rustsec) against the
-  [RustSec advisory database](https://rustsec.org) and
-  [`cargo deny`](https://github.com/EmbarkStudios/cargo-deny) for advisories,
-  licences, and duplicate or banned crates, on every push and weekly.
-- `rustls` is the default TLS backend, so no system OpenSSL is required.
-
-To check a build yourself:
-
-```bash
-cargo install cargo-audit cargo-deny
-cargo audit
-cargo deny check
-```
-
-[`TransportError`]: https://docs.rs/kavenegar/latest/kavenegar/error/struct.TransportError.html
-[`MAX_RESPONSE_BYTES`]: https://docs.rs/kavenegar/latest/kavenegar/client/constant.MAX_RESPONSE_BYTES.html
-[`Kavenegar::new`]: https://docs.rs/kavenegar/latest/kavenegar/struct.Kavenegar.html#method.new
-[`Error::is_retryable`]: https://docs.rs/kavenegar/latest/kavenegar/enum.Error.html#method.is_retryable
-[`reqwest::Client`]: https://docs.rs/reqwest/latest/reqwest/struct.Client.html
+GitHub Actions are pinned to commit SHAs. CI uses read-only repository access.
+Pushes to main, pull requests and the weekly schedule report security failures
+in Actions. Subscribe to workflow notifications for scheduled failures.
