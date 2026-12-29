@@ -34,11 +34,13 @@ impl<'a> MediaService<'a> {
         Self { client }
     }
 
-    /// Uploads a file.
+    /// Uploads a JPEG, GIF or MP4. Supply a bare file name with the matching
+    /// extension. Kavenegar checks the actual content and video duration.
     ///
     /// This crate does not read the file for you, so you stay in charge of
     /// how it is loaded — with `tokio::fs::read` in async code, or
-    /// `std::fs::read` elsewhere.
+    /// `std::fs::read` elsewhere. On [`Error::UnconfirmedUpload`], check
+    /// the media list before retrying.
     ///
     /// ```no_run
     /// # async fn run(client: kavenegar::Kavenegar) -> Result<(), Box<dyn std::error::Error>> {
@@ -79,11 +81,12 @@ impl<'a> MediaService<'a> {
     /// # Errors
     ///
     /// Returns [`Error::InvalidParameter`], before
-    /// anything is sent, if `id` is empty. Otherwise returns
+    /// anything is sent, if `id` is not a GUID. Otherwise returns
     /// [`Error::Api`] when Kavenegar refuses the request, or
     /// another [`Error`] if it cannot be sent or decoded.
     pub async fn get(self, id: impl Into<String>) -> Result<Media> {
-        let id = non_empty_id(id)?;
+        let id = id.into();
+        crate::check::media_id("id", &id)?;
         // Documented as an HTTP GET.
         self.client
             .call_one(Verb::Get, MODULE, "get", vec![("id", id)])
@@ -95,11 +98,12 @@ impl<'a> MediaService<'a> {
     /// # Errors
     ///
     /// Returns [`Error::InvalidParameter`], before
-    /// anything is sent, if `id` is empty. Otherwise returns
+    /// anything is sent, if `id` is not a GUID. Otherwise returns
     /// [`Error::Api`] when Kavenegar refuses the request, or
     /// another [`Error`] if it cannot be sent or decoded.
     pub async fn delete(self, id: impl Into<String>) -> Result<MediaDeletion> {
-        let id = non_empty_id(id)?;
+        let id = id.into();
+        crate::check::media_id("id", &id)?;
         // Documented as an HTTP DELETE.
         self.client
             .call_one(Verb::Delete, MODULE, "delete", vec![("id", id)])
@@ -120,9 +124,7 @@ impl std::fmt::Debug for UploadBuilder<'_> {
     /// Shows the file's size rather than dumping its bytes into a log.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UploadBuilder")
-            .field("file_name", &self.file_name)
             .field("bytes", &self.bytes.len())
-            .field("mime", &self.mime)
             .finish_non_exhaustive()
     }
 }
@@ -143,19 +145,33 @@ impl<'a> IntoFuture for UploadBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            if self.file_name.trim().is_empty() {
-                return Err(Error::invalid("file_name", "must not be empty"));
+            if self.file_name.len() > 255
+                || self
+                    .file_name
+                    .chars()
+                    .any(|c| matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+                || self.file_name.trim() != self.file_name
+                || self.file_name.contains(['/', '\\', '"', ':'])
+                || self.file_name.contains(char::is_control)
+            {
+                return Err(Error::invalid(
+                    "file_name",
+                    "use a bare name of at most 255 bytes without paths, quotes or controls",
+                ));
             }
             if self.bytes.is_empty() {
                 return Err(Error::invalid("bytes", "must not be empty"));
             }
 
-            let mime = self
+            let mime = guess_mime(&self.file_name).ok_or_else(|| {
+                Error::invalid("file_name", "expected a .jpg, .jpeg, .gif or .mp4 file")
+            })?;
+            if self
                 .mime
-                .unwrap_or_else(|| guess_mime(&self.file_name).to_owned());
-
-            // Kavenegar's published limits; checking them here saves
-            // uploading tens of megabytes only to be refused.
+                .is_some_and(|value| !value.eq_ignore_ascii_case(mime))
+            {
+                return Err(Error::invalid("mime", "must match the file extension"));
+            }
             let limit = if mime.starts_with("video/") {
                 MAX_VIDEO_BYTES
             } else {
@@ -172,16 +188,23 @@ impl<'a> IntoFuture for UploadBuilder<'a> {
                 ));
             }
 
+            if !matches_signature(mime, &self.bytes) {
+                return Err(Error::invalid(
+                    "bytes",
+                    "file signature does not match its extension",
+                ));
+            }
             let part = reqwest::multipart::Part::bytes(self.bytes)
                 .file_name(self.file_name)
-                .mime_str(&mime)
-                .map_err(|_| {
-                    Error::invalid("mime", format!("`{mime}` is not a valid MIME type"))
-                })?;
+                .mime_str(mime)
+                .map_err(|_| Error::invalid("mime", "invalid MIME type"))?;
 
-            self.client
+            let media: Media = self
+                .client
                 .call_upload(MODULE, "upload", "File", part)
-                .await
+                .await?;
+            crate::check::media_id("id", &media.id).map_err(|_| Error::UnconfirmedUpload)?;
+            Ok(media)
         })
     }
 }
@@ -217,9 +240,11 @@ impl<'a> IntoFuture for MediaListBuilder<'a> {
         Box::pin(async move {
             let mut params = Vec::new();
             if let Some(page) = self.page {
+                crate::check::positive("page", page)?;
                 params.push(("page", page.to_string()));
             }
             if let Some(size) = self.size {
+                crate::check::positive("size", size)?;
                 params.push(("size", size.to_string()));
             }
 
@@ -250,33 +275,32 @@ struct MediaListing {
 
 /// Reads a list that may arrive as `null`.
 fn null_list<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Vec<Media>, D::Error> {
-    Ok(Option::<Vec<Media>>::deserialize(d)?.unwrap_or_default())
+    Ok(
+        Option::<crate::de::BoundedList<crate::de::Object<Media>>>::deserialize(d)?
+            .map(|records| records.0.into_iter().map(|record| record.0).collect())
+            .unwrap_or_default(),
+    )
 }
 
 impl MediaListing {
     fn into_page(self) -> Page<Media> {
-        // `i64::div_ceil` is still unstable. Values come off the wire, so the
-        // addition is checked rather than trusted not to overflow.
+        // Subtract before dividing so even i64::MAX rounds up safely.
         let total_pages = match self.size {
-            size if size > 0 => self
-                .total
-                .checked_add(size - 1)
-                .map_or(1, |sum| sum / size)
-                .max(1),
+            size if size > 0 && self.total > 0 => 1 + (self.total - 1) / size,
             _ => 1,
         };
         Page {
             items: self.list,
             total_count: self.total,
             current_page: self.page.max(1),
-            total_pages: total_pages.max(1),
+            total_pages,
             page_size: self.size,
         }
     }
 }
 
 /// An uploaded media file.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct Media {
     /// The file's unique identifier, a GUID.
@@ -313,7 +337,7 @@ pub struct Media {
 }
 
 /// The moderation outcome for an uploaded file.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct MediaReview {
     /// `1` when approved, `2` when rejected.
@@ -339,7 +363,7 @@ impl MediaReview {
 }
 
 /// How far along a media file's processing is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum MediaStatus {
     /// Still being processed.
@@ -383,6 +407,15 @@ impl From<i64> for MediaStatus {
     }
 }
 
+impl Serialize for MediaStatus {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_i64(self.code())
+    }
+}
+
 impl<'de> Deserialize<'de> for MediaStatus {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         Ok(MediaStatus::from(lenient_i64(d)?))
@@ -390,7 +423,7 @@ impl<'de> Deserialize<'de> for MediaStatus {
 }
 
 /// The outcome of deleting a media file.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct MediaDeletion {
     /// The identifier that was deleted.
@@ -401,28 +434,32 @@ pub struct MediaDeletion {
     pub deleted: bool,
 }
 
-fn non_empty_id(id: impl Into<String>) -> Result<String> {
-    let id = id.into();
-    if id.trim().is_empty() {
-        return Err(Error::invalid("id", "must not be empty"));
+// Catch wrong file types locally. A matching prefix does not validate
+// container contents, codecs, duration or safety for a media decoder.
+fn matches_signature(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "video/mp4" => bytes.len() >= 16 && bytes.get(4..8) == Some(b"ftyp"),
+        _ => false,
     }
-    Ok(id)
 }
 
 /// Maps the extensions Kavenegar accepts to their MIME types.
-fn guess_mime(file_name: &str) -> &'static str {
-    let extension = file_name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
-
-    match extension.as_str() {
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "mp4" => "video/mp4",
-        _ => "application/octet-stream",
+fn guess_mime(file_name: &str) -> Option<&'static str> {
+    let (stem, extension) = file_name.rsplit_once('.')?;
+    if stem.trim_matches(['.', ' ']).is_empty() {
+        return None;
+    }
+    match extension.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "mp4" => Some("video/mp4"),
+        _ => None,
     }
 }
+
+private_debug!(Media, MediaReview, MediaDeletion);
 
 #[cfg(test)]
 mod tests {
@@ -430,13 +467,13 @@ mod tests {
 
     #[test]
     fn mime_is_guessed_from_the_extension() {
-        assert_eq!(guess_mime("sample.jpg"), "image/jpeg");
-        assert_eq!(guess_mime("SAMPLE.JPEG"), "image/jpeg");
-        assert_eq!(guess_mime("clip.mp4"), "video/mp4");
-        assert_eq!(guess_mime("art.gif"), "image/gif");
-        assert_eq!(guess_mime("notes.txt"), "application/octet-stream");
+        assert_eq!(guess_mime("sample.jpg"), Some("image/jpeg"));
+        assert_eq!(guess_mime("SAMPLE.JPEG"), Some("image/jpeg"));
+        assert_eq!(guess_mime("clip.mp4"), Some("video/mp4"));
+        assert_eq!(guess_mime("art.gif"), Some("image/gif"));
+        assert_eq!(guess_mime("notes.txt"), None);
         // A bare name is not an extension.
-        assert_eq!(guess_mime("jpg"), "application/octet-stream");
+        assert_eq!(guess_mime("jpg"), None);
     }
 
     #[test]
@@ -468,6 +505,28 @@ mod tests {
 
         let gone: MediaDeletion = serde_json::from_str(r#"{"id":"abc","deleted":"true"}"#).unwrap();
         assert!(gone.deleted);
+    }
+
+    #[test]
+    fn status_round_trips_as_a_number_and_invalid_deletion_flags_fail() {
+        for status in [MediaStatus::Ready, MediaStatus::Other(67)] {
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(json, status.code().to_string());
+            assert_eq!(serde_json::from_str::<MediaStatus>(&json).unwrap(), status);
+        }
+        assert!(serde_json::from_str::<MediaDeletion>(r#"{"deleted":2}"#).is_err());
+        assert!(serde_json::from_str::<MediaDeletion>(r#"{"deleted":-1}"#).is_err());
+    }
+
+    #[test]
+    fn large_totals_do_not_wrap_or_hide_following_pages() {
+        let listing = MediaListing {
+            page: 1,
+            size: 2,
+            total: i64::MAX,
+            list: vec![],
+        };
+        assert_eq!(listing.into_page().total_pages, i64::MAX / 2 + 1);
     }
 
     #[test]

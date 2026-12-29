@@ -611,6 +611,74 @@ async fn account_settings_have_one_value_per_parameter() {
 }
 
 #[tokio::test]
+async fn upload_requires_an_id_that_can_be_used_for_media_requests() {
+    for body in [
+        r#"{"return":{"status":200},"entries":{}}"#,
+        r#"{"return":{"status":200},"entries":{"id":null}}"#,
+        r#"{"return":{"status":200},"entries":[{"id":""}]}"#,
+        r#"{"return":{"status":200},"entries":{"id":"  "}}"#,
+        r#"{"return":{"status":200},"entries":{"id":"not-a-guid"}}"#,
+    ] {
+        let stub = Stub::start("200 OK", body).await;
+        let err = stub
+            .client()
+            .media()
+            .upload("a.gif", b"GIF89a")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::UnconfirmedUpload));
+        assert!(!err.is_retryable());
+        assert_eq!(stub.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn upload_uses_a_checked_multipart_name_and_type() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":{"id":"3fa85f64-5717-4562-b3fc-2c963f66afa6"}}"#,
+    )
+    .await;
+    let c = stub.client();
+    for name in [
+        "file.exe",
+        ".jpg",
+        "a\"b.gif",
+        "a\r\nb.mp4",
+        "../secret.jpg",
+        r"C:\private\file.jpg",
+    ] {
+        let err = c.media().upload(name, b"data").await.unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidParameter {
+                parameter: "file_name",
+                ..
+            }
+        ));
+    }
+    assert!(matches!(
+        c.media().upload("a.jpg", b"data").mime("video/mp4").await,
+        Err(Error::InvalidParameter {
+            parameter: "mime",
+            ..
+        })
+    ));
+    assert!(stub.requests.lock().unwrap().is_empty());
+    let media = c
+        .media()
+        .upload("a.GIF", b"GIF89a")
+        .mime("IMAGE/GIF")
+        .await
+        .unwrap();
+    assert_eq!(media.id, "3fa85f64-5717-4562-b3fc-2c963f66afa6");
+    let request = stub.last_request();
+    assert!(request.starts_with("POST /test-key/media/upload.json "));
+    assert!(request.contains("name=\"File\"; filename=\"a.GIF\""));
+    assert!(request.contains("image/gif"));
+}
+
+#[tokio::test]
 async fn status_history_and_cancellation_use_distinct_identifiers() {
     let stub = Stub::start(
         "200 OK",
