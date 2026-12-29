@@ -571,6 +571,49 @@ async fn verification_messages_stay_private_even_for_partial_echoes() {
     assert_eq!(api.message(), "[REDACTED]");
 }
 
+#[cfg(all(
+    feature = "verify",
+    feature = "line",
+    feature = "media",
+    feature = "account"
+))]
+#[test]
+fn sensitive_builders_and_records_do_not_dump_data() {
+    let c = client_for("http://127.0.0.1");
+    let account: kavenegar::AccountConfig =
+        serde_json::from_str(r#"{"defaultsender":"private"}"#).unwrap();
+    let template: kavenegar::Template =
+        serde_json::from_str(r#"{"id":7,"textmessage":"private","name":"private"}"#).unwrap();
+    let line: kavenegar::BlockedResult = serde_json::from_str(r#"{"receptor":"private"}"#).unwrap();
+    let media: kavenegar::Media = serde_json::from_str(r#"{"name":"private"}"#).unwrap();
+    let shown = [
+        format!("{account:#?} {template:?} {line:?} {media:?}"),
+        format!(
+            "{:?}",
+            c.verify().lookup("0912", "private", "123").tag("private")
+        ),
+        format!(
+            "{:?}",
+            c.verify().clone_template("private").from_name("private")
+        ),
+        format!("{:?}", c.line().blocked("private")),
+        format!(
+            "{:?}",
+            c.sms()
+                .send(["0912"], "private")
+                .tag("private")
+                .policy("private")
+                .media_id("private")
+        ),
+        format!("{:?}", c.sms().receive("private")),
+        format!("{:?}", c.sms().inbox_paged("private")),
+        format!("{:?}", c.sms().latest_outbox().sender("private")),
+    ];
+    for text in shown {
+        assert!(!text.contains("private") && !text.contains(KEY));
+    }
+}
+
 #[tokio::test]
 async fn non_json_responses_are_rejected_without_format_detection() {
     let (base, seen) = raw_server(http_response("200 OK", "<response>private</response>")).await;

@@ -39,9 +39,7 @@ impl<'a> LineService<'a> {
     /// ```no_run
     /// # async fn run(client: kavenegar::Kavenegar) -> Result<(), kavenegar::Error> {
     /// let blocked = client.line().blocked("10004346").page(1).await?;
-    /// for entry in blocked {
-    ///     println!("{} blocked at {}", entry.number, entry.date);
-    /// }
+    /// println!("{} blocked entries", blocked.len());
     /// # Ok(())
     /// # }
     /// ```
@@ -59,7 +57,9 @@ impl<'a> LineService<'a> {
     ///
     /// The result reports, per recipient, whether it was newly blocked
     /// ([`BlockedState::Active`]) or already present
-    /// ([`BlockedState::AlreadyExists`]).
+    /// ([`BlockedState::AlreadyExists`]). The returned line and numbers must
+    /// match, allowing equivalent Iranian mobile prefixes. Results are ordered as requested. On
+    /// [`Error::IncompleteBlockResults`], check the list before retrying.
     ///
     /// # Errors
     ///
@@ -74,9 +74,7 @@ impl<'a> LineService<'a> {
         receptors: impl IntoIterator<Item = impl Into<String>>,
     ) -> Result<Vec<BlockedResult>> {
         let params = block_params(line_number, receptors, MAX_RECEPTORS)?;
-        self.client
-            .call_list(Verb::Post, MODULE, "add", params)
-            .await
+        self.results(Verb::Post, "add", params).await
     }
 
     /// Removes up to 50 recipients from a line's blocked list.
@@ -107,7 +105,10 @@ impl<'a> LineService<'a> {
     /// Checks whether up to 200 recipients are on a line's blocked list.
     ///
     /// Each result carries [`BlockedState::Active`] when the recipient is
-    /// blocked, or [`BlockedState::NotExists`] when it is not.
+    /// blocked, or [`BlockedState::NotExists`] when it is not. Use
+    /// [`BlockedState::is_confirmed_clear`] to exclude unknown statuses.
+    /// Results are in request order. Missing or mismatched lines or numbers
+    /// produce [`Error::IncompleteBlockResults`].
     ///
     /// # Errors
     ///
@@ -123,14 +124,64 @@ impl<'a> LineService<'a> {
     ) -> Result<Vec<BlockedResult>> {
         let params = block_params(line_number, receptors, MAX_RECEPTORS)?;
         // Documented as an HTTP GET.
-        self.client
-            .call_list(Verb::Get, MODULE, "exists", params)
-            .await
+        self.results(Verb::Get, "exists", params).await
+    }
+
+    async fn results(
+        self,
+        verb: Verb,
+        method: &'static str,
+        params: Vec<(&'static str, String)>,
+    ) -> Result<Vec<BlockedResult>> {
+        let [("linenumber", line), ("receptor", recipients)] = params.as_slice() else {
+            return Err(Error::IncompleteBlockResults {
+                results: Vec::new(),
+            });
+        };
+        let (line, recipients) = (line.clone(), recipients.clone());
+        let mut results: Vec<BlockedResult> =
+            self.client.call_list(verb, MODULE, method, params).await?;
+        if results.len() != recipients.split(',').count()
+            || results
+                .iter()
+                .any(|entry| !same_number(&entry.line_number, &line))
+        {
+            return Err(Error::IncompleteBlockResults { results });
+        }
+        // Match each result once, even for repeated numbers or reordered replies.
+        // At most MAX_RECEPTORS (200) short identifiers are compared per lookup.
+        for (index, recipient) in recipients.split(',').enumerate() {
+            let Some(offset) = results[index..]
+                .iter()
+                .position(|r| same_number(&r.receptor, recipient))
+            else {
+                return Err(Error::IncompleteBlockResults { results });
+            };
+            results.swap(index, index + offset);
+        }
+        Ok(results)
     }
 }
 
+// Only normalize complete Iranian mobile numbers. Never match short codes,
+// unrelated international destinations or different lines by suffix.
+fn same_number(left: &str, right: &str) -> bool {
+    fn mobile(number: &str) -> Option<&str> {
+        let national = number
+            .strip_prefix("+98")
+            .or_else(|| number.strip_prefix("0098"))
+            .or_else(|| number.strip_prefix("98").filter(|_| number.len() == 12))
+            .or_else(|| number.strip_prefix('0'))
+            .unwrap_or(number);
+        (national.len() == 10
+            && national.starts_with('9')
+            && national.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(national)
+    }
+    left == right || matches!((mobile(left), mobile(right)), (Some(a), Some(b)) if a == b)
+}
+
 /// Builds a call to `line/blocked/list`. Await it to run the query.
-#[derive(Debug)]
 #[must_use = "the query only runs when the builder is awaited"]
 pub struct BlockedListBuilder<'a> {
     client: &'a Kavenegar,
@@ -174,6 +225,7 @@ impl<'a> IntoFuture for BlockedListBuilder<'a> {
             check::number("line_number", &self.line_number)?;
             let mut params = vec![("linenumber", self.line_number)];
             if let Some(page_number) = self.page_number {
+                check::positive("page", page_number)?;
                 params.push(("pagenumber", page_number.to_string()));
             }
             if let Some(start_date) = self.start_date {
@@ -190,7 +242,7 @@ impl<'a> IntoFuture for BlockedListBuilder<'a> {
 }
 
 /// An entry in a line's blocked list, as returned by `line/blocked/list`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct BlockedNumber {
     /// The blocked recipient number, partially masked by the API.
@@ -263,7 +315,9 @@ impl From<i64> for BlockReason {
 impl<'de> Deserialize<'de> for BlockReason {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         // Documented as a string, shown as a number in the example.
-        Ok(BlockReason::from(lenient_i64(d)?))
+        Ok(crate::de::optional_i64(d)?
+            .map(BlockReason::from)
+            .unwrap_or_default())
     }
 }
 
@@ -274,7 +328,7 @@ impl Serialize for BlockReason {
 }
 
 /// The outcome for one recipient of a block or existence check.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct BlockedResult {
     /// The line the block applies to.
@@ -289,7 +343,7 @@ pub struct BlockedResult {
 }
 
 /// The outcome of [`LineService::unblock`].
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct Unblocked {
     /// Kavenegar's summary, such as `Done-removed 1 item from blacklist`.
@@ -313,7 +367,15 @@ pub enum BlockedState {
 }
 
 impl BlockedState {
-    /// Whether the recipient is on the blocked list.
+    /// True only when the API explicitly reported that the number is absent.
+    /// An unknown status never counts as clearance.
+    #[must_use]
+    pub fn is_confirmed_clear(&self) -> bool {
+        matches!(self, BlockedState::NotExists)
+    }
+
+    /// Whether the API confirmed a block. For a send decision use
+    /// [`Self::is_confirmed_clear`] to distinguish an unknown status.
     #[must_use]
     pub fn is_blocked(&self) -> bool {
         matches!(self, BlockedState::Active | BlockedState::AlreadyExists)
@@ -341,7 +403,7 @@ fn block_params(
     let line_number = line_number.into();
     check::number("line_number", &line_number)?;
 
-    let receptors: Vec<String> = receptors.into_iter().map(Into::into).collect();
+    let receptors: Vec<String> = check::batch(receptors, max);
     if receptors.is_empty() {
         return Err(Error::invalid(
             "receptors",
@@ -351,7 +413,7 @@ fn block_params(
     if receptors.len() > max {
         return Err(Error::invalid(
             "receptors",
-            format!("at most {max} recipients per call, got {}", receptors.len()),
+            format!("at most {max} recipients per call"),
         ));
     }
 
@@ -362,6 +424,13 @@ fn block_params(
         ("receptor", receptors.join(",")),
     ])
 }
+
+private_debug!(
+    BlockedListBuilder<'_>,
+    BlockedNumber,
+    BlockedResult,
+    Unblocked
+);
 
 #[cfg(test)]
 mod tests {
@@ -426,6 +495,15 @@ mod tests {
         assert_eq!(results[3].status, BlockedState::Other);
         assert_eq!(results[4].status, BlockedState::Other);
         assert_eq!(results[4].line_number, "12345");
+    }
+
+    #[test]
+    fn missing_reasons_never_imply_permission_to_unblock() {
+        for json in [r#"{}"#, r#"{"blockreason":null}"#, r#"{"blockreason":" "}"#] {
+            let item: BlockedNumber = serde_json::from_str(json).unwrap();
+            assert_eq!(item.block_reason, BlockReason::Unknown);
+            assert!(!item.block_reason.is_removable());
+        }
     }
 
     #[test]

@@ -584,6 +584,127 @@ async fn one_record_endpoints_reject_bad_envelopes_and_wrong_cardinality() {
 }
 
 #[tokio::test]
+async fn invalid_parameters_fail_before_any_request() {
+    use kavenegar::{SendMethod, SourceType, Toggle};
+    let stub = Stub::start("200 OK", "{}").await;
+    let c = stub.client();
+    let template = || {
+        c.verify()
+            .add_template("Login", SourceType::Website, SendMethod::Sms)
+            .text_message("Code %token")
+    };
+    let settings = || c.account().update_config();
+    for result in [
+        c.sms().inbox_paged("1000").page(0).await.unwrap_err(),
+        c.line().blocked("1000").page(0).await.unwrap_err(),
+        c.verify().templates().page(0).await.unwrap_err(),
+        c.media().list().size(0).await.unwrap_err(),
+        c.media().get("bad").await.unwrap_err(),
+        c.media()
+            .delete("3fa85f64-5717-4562-b3fc-2c963f66afaZ")
+            .await
+            .unwrap_err(),
+        c.sms()
+            .send(["0912"], "test")
+            .media_id("1")
+            .await
+            .unwrap_err(),
+        c.sms()
+            .send_array(["0912"], ["a"])
+            .sender("1000")
+            .media_id("2")
+            .await
+            .unwrap_err(),
+        c.sms()
+            .send(["0912"], "test")
+            .policy(" ")
+            .await
+            .unwrap_err(),
+        c.verify().template(0).await.unwrap_err(),
+        c.verify().delete_template(-1).await.unwrap_err(),
+        c.verify()
+            .clone_template("Login")
+            .from_id(-1)
+            .await
+            .unwrap_err(),
+        c.verify()
+            .delete_template(1)
+            .sub_account_api_key("child")
+            .sub_account_local_id("0001")
+            .await
+            .unwrap_err(),
+        c.media().list().page(0).await.unwrap_err(),
+        c.verify()
+            .templates()
+            .sub_account_api_key("")
+            .await
+            .unwrap_err(),
+        c.verify()
+            .delete_template(1)
+            .sub_account_local_id(" ")
+            .await
+            .unwrap_err(),
+        c.verify()
+            .lookup("0912", "Login", "123456")
+            .token2("")
+            .await
+            .unwrap_err(),
+        template().await.unwrap_err(),
+        template()
+            .source_url("https://example.com")
+            .await
+            .unwrap_err(),
+        template()
+            .source_name("Example")
+            .source_url("https://example.com")
+            .primary_line_number("1,2")
+            .await
+            .unwrap_err(),
+        template()
+            .source_name("Example")
+            .source_url("https://example.com")
+            .text_message("only %token2")
+            .await
+            .unwrap_err(),
+        c.verify()
+            .clone_template("Bad_Name")
+            .from_id(1)
+            .await
+            .unwrap_err(),
+        settings().default_sender("1,2").await.unwrap_err(),
+        settings().debug_mode(Toggle::JustFaults).await.unwrap_err(),
+        settings().min_credit_alarm(-1).await.unwrap_err(),
+        settings().await.unwrap_err(),
+        c.sms().status_by_local_id(0..3001).await.unwrap_err(),
+        c.sms().count_inbox(1).end_date(86_402).await.unwrap_err(),
+        c.sms().count_outbox(1).end_date(86_402).await.unwrap_err(),
+        c.sms().select_outbox(1).end_date(86_402).await.unwrap_err(),
+        c.sms()
+            .status_by_receptor("0912", 1)
+            .end_date(86_402)
+            .await
+            .unwrap_err(),
+        c.sms()
+            .inbox_paged("1000")
+            .start_date(1)
+            .end_date(172_802)
+            .await
+            .unwrap_err(),
+        c.verify()
+            .lookup("0912", "Login", "123a")
+            .channel(kavenegar::VerifyChannel::Call)
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(result, Error::InvalidParameter { .. }),
+            "{result:?}"
+        );
+    }
+    assert!(stub.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn account_settings_have_one_value_per_parameter() {
     use kavenegar::Toggle;
     let stub = Stub::start("200 OK", r#"{"return":{"status":200},"entries":{}}"#).await;
@@ -844,6 +965,43 @@ async fn template_management_keeps_sub_account_keys_in_the_form() {
     );
 }
 
+#[tokio::test]
+async fn line_and_media_listings_use_their_own_pagination_formats() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[],"metadata":{"CurrentPage":"1","TotalPages":"2"}}"#,
+    )
+    .await;
+    let page = stub
+        .client()
+        .line()
+        .blocked("1000")
+        .page(1)
+        .start_date(1234)
+        .block_reason(kavenegar::BlockReason::OptOut)
+        .await
+        .unwrap();
+    assert_eq!(page.next_page(), Some(2));
+    stub.assert_post(
+        "line/blocked/list",
+        &[
+            ("linenumber", "1000"),
+            ("pagenumber", "1"),
+            ("blockreason", "2"),
+            ("startdate", "1234"),
+        ],
+    );
+
+    let stub = Stub::start("200 OK",r#"{"return":{"status":200},"entries":{"page":2,"size":2,"total":5,"list":[{"id":"a"},{"id":"b"}]}}"#).await;
+    let page = stub.client().media().list().page(2).size(2).await.unwrap();
+    assert_eq!(page.next_page(), Some(3));
+    assert_eq!(page.len(), 2);
+    assert!(
+        stub.last_request()
+            .starts_with("GET /test-key/media/list.json?page=2&size=2 ")
+    );
+}
+
 #[cfg(feature = "call")]
 #[tokio::test]
 async fn tts_round_trips_persian_text_and_distinct_local_ids() {
@@ -986,6 +1144,179 @@ async fn each_paid_recipient_requires_a_receipt() {
         c.call().text_to_speech(["0912", "0913"], "hi").await,
         Err(Error::UnconfirmedSend {message_ids, ..}) if message_ids == [1]
     ));
+}
+
+#[tokio::test]
+async fn block_checks_distinguish_absent_unknown_and_incomplete() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[{"linenumber":"1000","receptor":"0912","status":"unknown"}]}"#,
+    )
+    .await;
+    let c = stub.client();
+    let results = c.line().is_blocked("1000", ["0912"]).await.unwrap();
+    assert!(!results[0].status.is_confirmed_clear());
+    assert!(BlockedState::NotExists.is_confirmed_clear());
+    assert!(matches!(
+        c.line().is_blocked("1000", ["0912", "0913"]).await,
+        Err(Error::IncompleteBlockResults { .. })
+    ));
+}
+
+#[tokio::test]
+async fn block_results_must_match_each_requested_line_and_recipient() {
+    for body in [
+        r#"{"return":{"status":200},"entries":[{"linenumber":"1001","receptor":"0912","status":"NotExists"}]}"#,
+        r#"{"return":{"status":200},"entries":[{"linenumber":"1000","receptor":"0913","status":"NotExists"}]}"#,
+        r#"{"return":{"status":200},"entries":[{"receptor":"0912","status":"NotExists"}]}"#,
+    ] {
+        let stub = Stub::start("200 OK", body).await;
+        assert!(matches!(
+            stub.client().line().is_blocked("1000", ["0912"]).await,
+            Err(Error::IncompleteBlockResults { .. })
+        ));
+    }
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[
+            {"linenumber":"1000","receptor":"0913","status":"NotExists"},
+            {"linenumber":"1000","receptor":"0912","status":"Active"}]}"#,
+    )
+    .await;
+    let client = stub.client();
+    let results = client
+        .line()
+        .is_blocked("1000", ["0912", "0913"])
+        .await
+        .unwrap();
+    assert_eq!(results[0].receptor, "0912");
+    assert!(results[0].status.is_blocked());
+    assert!(results[1].status.is_confirmed_clear());
+    assert!(matches!(
+        client.line().block("1000", ["0912", "0912"]).await,
+        Err(Error::IncompleteBlockResults { .. })
+    ));
+}
+
+#[tokio::test]
+async fn invalid_routing_duplicate_ids_and_file_signatures_are_rejected_locally() {
+    use kavenegar::MessageType;
+    let stub = Stub::start("200 OK", "{}").await;
+    let c = stub.client();
+    for err in [
+        c.sms()
+            .send(["0912"], "test")
+            .sender("1000")
+            .message_type(MessageType::Flash)
+            .await
+            .unwrap_err(),
+        c.sms()
+            .send_array(["0912", "0913"], ["a", "b"])
+            .senders(["3000123", "1000"])
+            .message_type(MessageType::AppMemory)
+            .await
+            .unwrap_err(),
+        c.sms()
+            .send(["0912", "0913"], "test")
+            .local_ids([8, 8])
+            .await
+            .unwrap_err(),
+        c.sms()
+            .send_array(["0912", "0913"], ["a", "b"])
+            .sender("1000")
+            .local_ids([8, 8])
+            .await
+            .unwrap_err(),
+        c.sms()
+            .send(["0912"], "test")
+            .schedule_at(-1)
+            .await
+            .unwrap_err(),
+        c.media().upload("a.gif", b"nonsense").await.unwrap_err(),
+        c.media().upload("a.jpg", b"GIF89a").await.unwrap_err(),
+        c.media().upload("a.mp4", b"GIF89a").await.unwrap_err(),
+        c.media()
+            .upload("a\u{202e}.gif", b"GIF89a")
+            .await
+            .unwrap_err(),
+    ] {
+        assert!(matches!(err, Error::InvalidParameter { .. }));
+    }
+    #[cfg(feature = "call")]
+    assert!(matches!(
+        c.call()
+            .text_to_speech(["0912", "0913"], "test")
+            .local_ids(["abc", "abc"])
+            .await,
+        Err(Error::InvalidParameter { .. })
+    ));
+    assert!(stub.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn optional_fields_match_the_rest_guide() {
+    use kavenegar::{FallbackMethod, MessageType, SendMethod, SourceType};
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[{"messageid":1},{"messageid":2}]}"#,
+    )
+    .await;
+    let c = stub.client();
+    c.sms()
+        .send_array(["0912", "0913"], ["الف", "ب"])
+        .senders(["300012", "300034"])
+        .message_types([MessageType::Flash, MessageType::SimMemory])
+        .schedule_at(1234)
+        .tag("group")
+        .local_ids([4, 5])
+        .hide_recipient(true)
+        .await
+        .unwrap();
+    stub.assert_post(
+        "sms/sendarray",
+        &[
+            ("receptor", r#"["0912","0913"]"#),
+            ("sender", r#"["300012","300034"]"#),
+            ("message", r#"["الف","ب"]"#),
+            ("type", "[0,2]"),
+            ("date", "1234"),
+            ("tag", "group"),
+            ("localmessageids", "[4,5]"),
+            ("hide", "1"),
+        ],
+    );
+    let stub = Stub::start("200 OK", r#"{"return":{"status":200},"entries":{"id":7}}"#).await;
+    stub.client()
+        .verify()
+        .add_template("Login", SourceType::MobileApp, SendMethod::Sms)
+        .source_name("sample")
+        .source_url("https://example.com")
+        .fallback_method(FallbackMethod::Call)
+        .switch_ttl(3)
+        .primary_line_number("1000")
+        .secondary_line_number("2000")
+        .text_message("code %token")
+        .voice_message("$token")
+        .sub_account_local_id("child-7")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "verify/addtemplate",
+        &[
+            ("name", "Login"),
+            ("sourceType", "1"),
+            ("sendMethod", "1"),
+            ("sourceUrl", "https://example.com"),
+            ("sourceName", "sample"),
+            ("fallBackMethod", "2"),
+            ("switchTTL", "3"),
+            ("primaryLineNumber", "1000"),
+            ("secondaryLineNumber", "2000"),
+            ("textMessage", "code %token"),
+            ("voiceMessage", "$token"),
+            ("localId", "child-7"),
+        ],
+    );
 }
 
 #[tokio::test]
@@ -1203,6 +1534,66 @@ async fn alternative_template_selectors_are_sent_to_the_intended_method() {
         .await
         .unwrap();
     stub.assert_post("verify/deletetemplate", &[("id", "7"), ("localId", "12")]);
+}
+
+#[tokio::test]
+async fn block_matches_complete_mobile_numbers_across_prefixes() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[
+        {"linenumber":"123456","receptor":"09121234567","status":"Active"}]}"#,
+    )
+    .await;
+    for number in [
+        "+989121234567",
+        "00989121234567",
+        "989121234567",
+        "9121234567",
+        "09121234567",
+    ] {
+        let c = stub.client();
+        let added = c.line().block("123456", [number]).await.unwrap();
+        assert_eq!(added[0].status, BlockedState::Active);
+        assert!(
+            c.line().is_blocked("123456", [number]).await.unwrap()[0]
+                .status
+                .is_blocked()
+        );
+    }
+    for number in ["+449121234567", "09121234568", "0912", "009809121234567"] {
+        let err = stub
+            .client()
+            .line()
+            .is_blocked("123456", [number])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::IncompleteBlockResults { .. }));
+    }
+}
+
+#[tokio::test]
+async fn mismatched_block_line_keeps_unverified_records_private() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[
+        {"linenumber":"12345","receptor":"09224443333","status":"AlreadyExists"},
+        {"linenumber":"12345","receptor":"09111235555","status":"Active"}]}"#,
+    )
+    .await;
+    let err = stub
+        .client()
+        .line()
+        .block("123456", ["09224443333", "09111235555"])
+        .await
+        .unwrap_err();
+    assert!(!err.is_retryable());
+    assert!(!format!("{err:?} {err}").contains("09224443333"));
+    let Error::IncompleteBlockResults { results } = err else {
+        panic!("expected unverified results")
+    };
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].line_number, "12345");
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
