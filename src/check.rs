@@ -24,6 +24,7 @@ const MAX_NUMBER_DIGITS: usize = 20;
     not(any(
         feature = "sms",
         feature = "verify",
+        feature = "account",
         feature = "call",
         feature = "line"
     )),
@@ -37,16 +38,13 @@ pub(crate) fn number(parameter: &'static str, value: &str) -> Result<()> {
     if !digits.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Error::invalid(
             parameter,
-            format!(
-                "`{value}` is not a phone or line number; use ASCII digits with an \
-                 optional leading `+`, one number per value"
-            ),
+            "use ASCII digits with an optional leading `+`, one number per value",
         ));
     }
     if digits.len() > MAX_NUMBER_DIGITS {
         return Err(Error::invalid(
             parameter,
-            format!("`{value}` is longer than {MAX_NUMBER_DIGITS} digits"),
+            format!("must be at most {MAX_NUMBER_DIGITS} digits"),
         ));
     }
     Ok(())
@@ -102,9 +100,9 @@ pub(crate) fn tag(value: &str) -> Result<()> {
 /// from a secrets file is the usual culprit — or a `/`, `?`, `#` or `%` would
 /// silently point the request somewhere else, so only characters that are
 /// literal in a URL path segment are allowed.
-pub(crate) fn api_key(value: &str) -> Result<()> {
+pub(crate) fn api_key(parameter: &'static str, value: &str) -> Result<()> {
     if value.is_empty() {
-        return Err(Error::invalid("api_key", "must not be empty"));
+        return Err(Error::invalid(parameter, "must not be empty"));
     }
     let safe = value
         .bytes()
@@ -114,7 +112,7 @@ pub(crate) fn api_key(value: &str) -> Result<()> {
     if !safe || value.bytes().all(|b| b == b'.') {
         // The key itself is deliberately left out of the message.
         return Err(Error::invalid(
-            "api_key",
+            parameter,
             "contains whitespace or a character that is not allowed in a URL path; \
              check for a stray newline or quote around the key",
         ));
@@ -168,10 +166,10 @@ mod tests {
 
     #[test]
     fn api_keys_that_would_bend_the_url_are_refused() {
-        assert!(api_key("613472435563797A37677331D").is_ok());
-        assert!(api_key("abc=").is_ok());
+        assert!(api_key("api_key", "613472435563797A37677331D").is_ok());
+        assert!(api_key("api_key", "abc=").is_ok());
         for bad in ["key\n", " key", "a/b", "a?b", "a#b", "a%2Fb", "../x", ".."] {
-            assert!(api_key(bad).is_err(), "{bad:?}");
+            assert!(api_key("api_key", bad).is_err(), "{bad:?}");
         }
     }
 }

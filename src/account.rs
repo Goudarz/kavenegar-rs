@@ -5,8 +5,8 @@ use std::future::IntoFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::client::{BoxFuture, Kavenegar, Verb};
-use crate::de::{lenient_i64, lenient_string};
-use crate::error::Result;
+use crate::de::{lenient_i64, lenient_string, required_i64};
+use crate::error::{Error, Result};
 
 const MODULE: &str = "account";
 
@@ -33,8 +33,8 @@ impl<'a> AccountService<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Api`](crate::Error::Api) when Kavenegar refuses the request, or
-    /// another [`Error`](crate::Error) if it cannot be sent or decoded.
+    /// Returns [`Error::Api`] when Kavenegar refuses the request, or
+    /// another [`Error`] if it cannot be sent or decoded.
     pub async fn info(self) -> Result<AccountInfo> {
         self.client
             .call_one(Verb::Post, MODULE, "info", Vec::new())
@@ -45,8 +45,8 @@ impl<'a> AccountService<'a> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Api`](crate::Error::Api) when Kavenegar refuses the request, or
-    /// another [`Error`](crate::Error) if it cannot be sent or decoded.
+    /// Returns [`Error::Api`] when Kavenegar refuses the request, or
+    /// another [`Error`] if it cannot be sent or decoded.
     pub async fn config(self) -> Result<AccountConfig> {
         // Documented as a parameterless GET.
         self.client
@@ -64,7 +64,7 @@ impl<'a> AccountService<'a> {
     ///     .account()
     ///     .update_config()
     ///     .default_sender("10004346")
-    ///     .daily_report(Toggle::Enabled)
+    ///     .api_logs(Toggle::JustFaults)
     ///     .await?;
     /// # Ok(())
     /// # }
@@ -78,11 +78,11 @@ impl<'a> AccountService<'a> {
 }
 
 /// The account state returned by `account/info`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct AccountInfo {
     /// Remaining credit in Rials.
-    #[serde(rename = "remaincredit", default, deserialize_with = "lenient_i64")]
+    #[serde(rename = "remaincredit", deserialize_with = "required_i64")]
     pub remaining_credit: i64,
     /// Account expiry, as a Unix timestamp. Kavenegar describes this as a
     /// security measure for sub-accounts, not a deadline to act on.
@@ -94,7 +94,7 @@ pub struct AccountInfo {
 }
 
 /// The settings returned and accepted by `account/config`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct AccountConfig {
     /// API logging mode: `enabled`, `disabled` or `justfaults`.
@@ -141,49 +141,63 @@ impl Toggle {
 }
 
 /// Builds a call to `account/config`. Await it to apply the changes.
-#[derive(Debug)]
 #[must_use = "the settings are only applied when the builder is awaited"]
 pub struct UpdateConfigBuilder<'a> {
     client: &'a Kavenegar,
     params: Vec<(&'static str, String)>,
 }
 
+impl std::fmt::Debug for UpdateConfigBuilder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateConfigBuilder")
+            .field("settings", &self.params.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> UpdateConfigBuilder<'a> {
+    // Match other builders: the last setter wins. Never send duplicate keys.
+    fn set(&mut self, parameter: &'static str, value: String) {
+        self.params.retain(|(name, _)| *name != parameter);
+        self.params.push((parameter, value));
+    }
+
     /// Controls whether API calls are logged.
     pub fn api_logs(mut self, value: Toggle) -> Self {
-        self.params.push(("apilogs", value.as_str().to_owned()));
+        self.set("apilogs", value.as_str().to_owned());
         self
     }
 
-    /// Controls the daily usage report.
+    /// Requests a change to daily reporting. This field occurs in the
+    /// sample response but is absent from the published input table.
+    /// Verify the returned setting before relying on it.
     pub fn daily_report(mut self, value: Toggle) -> Self {
-        self.params.push(("dailyreport", value.as_str().to_owned()));
+        self.set("dailyreport", value.as_str().to_owned());
         self
     }
 
     /// Controls debug mode. While enabled, sends are accepted and charged
     /// nothing, but no message is delivered — useful for testing your code.
     pub fn debug_mode(mut self, value: Toggle) -> Self {
-        self.params.push(("debugmode", value.as_str().to_owned()));
+        self.set("debugmode", value.as_str().to_owned());
         self
     }
 
     /// Sets the line used when a send omits a sender.
     pub fn default_sender(mut self, sender: impl Into<String>) -> Self {
-        self.params.push(("defaultsender", sender.into()));
+        self.set("defaultsender", sender.into());
         self
     }
 
     /// Sets the credit threshold, in Rials, that triggers a low-balance alert.
     pub fn min_credit_alarm(mut self, rials: i64) -> Self {
-        self.params.push(("mincreditalarm", rials.to_string()));
+        self.set("mincreditalarm", rials.to_string());
         self
     }
 
     /// Controls whether failed messages are resent automatically.
     pub fn resend_failed(mut self, value: Toggle) -> Self {
-        self.params
-            .push(("resendfailed", value.as_str().to_owned()));
+        self.set("resendfailed", value.as_str().to_owned());
         self
     }
 }
@@ -194,6 +208,27 @@ impl<'a> IntoFuture for UpdateConfigBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
+            if self.params.is_empty() {
+                return Err(Error::invalid(
+                    "settings",
+                    "set at least one account setting",
+                ));
+            }
+            for &(name, ref value) in &self.params {
+                match name {
+                    "defaultsender" => crate::check::number("default_sender", value)?,
+                    "mincreditalarm" if value.starts_with('-') => {
+                        return Err(Error::invalid("min_credit_alarm", "must not be negative"));
+                    }
+                    "dailyreport" | "debugmode" | "resendfailed" if value == "justfaults" => {
+                        return Err(Error::invalid(
+                            name,
+                            "JustFaults is only supported for api_logs",
+                        ));
+                    }
+                    _ => {}
+                }
+            }
             self.client
                 .call_one(Verb::Post, MODULE, "config", self.params)
                 .await
@@ -201,22 +236,24 @@ impl<'a> IntoFuture for UpdateConfigBuilder<'a> {
     }
 }
 
+private_debug!(AccountInfo, AccountConfig);
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn update_config_sends_only_what_was_set() {
-        let c = Kavenegar::new("test-key");
+        let c = crate::client::local_test_client();
         let builder = c
             .account()
             .update_config()
             .default_sender("10004346")
-            .daily_report(Toggle::JustFaults);
+            .api_logs(Toggle::JustFaults);
 
         assert_eq!(builder.params.len(), 2);
         assert_eq!(builder.params[0], ("defaultsender", "10004346".to_owned()));
-        assert_eq!(builder.params[1], ("dailyreport", "justfaults".to_owned()));
+        assert_eq!(builder.params[1], ("apilogs", "justfaults".to_owned()));
     }
 
     #[test]
@@ -234,7 +271,7 @@ mod tests {
 
     #[test]
     fn an_untouched_update_sends_nothing() {
-        let c = Kavenegar::new("test-key");
+        let c = crate::client::local_test_client();
         assert!(c.account().update_config().params.is_empty());
     }
 }

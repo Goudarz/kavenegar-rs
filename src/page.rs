@@ -9,6 +9,7 @@ use crate::de::lenient_i64;
 /// Dereferences to a slice, so the common case reads like a `Vec`:
 ///
 /// ```no_run
+/// # #[cfg(feature = "verify")]
 /// # async fn run(client: kavenegar::Kavenegar) -> Result<(), kavenegar::Error> {
 /// let page = client.verify().templates().await?;
 /// for template in &page {
@@ -39,7 +40,9 @@ impl<T> Page<T> {
     /// Whether another page follows this one.
     #[must_use]
     pub fn has_more(&self) -> bool {
-        self.current_page < self.total_pages
+        self.current_page >= 1
+            && self.current_page < self.total_pages
+            && self.current_page < i64::from(u32::MAX)
     }
 
     /// The number to pass to the next request's `page`, if there is a next
@@ -146,6 +149,19 @@ impl PageMeta {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_or_unrepresentable_next_pages_stop_iteration() {
+        for current_page in [-1, 0, i64::from(u32::MAX), i64::MAX] {
+            let page = Page::<()> {
+                current_page,
+                total_pages: i64::MAX,
+                ..Default::default()
+            };
+            assert!(!page.has_more());
+            assert_eq!(page.next_page(), None);
+        }
+    }
 
     #[test]
     fn metadata_accepts_strings_and_numbers() {

@@ -9,10 +9,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 ///
 /// # Logging
 ///
-/// `Display` is safe to log: it never contains the API key, and never contains
-/// a response body. `Debug` also omits the API key, but does include response
-/// bodies, which may carry recipient numbers or message text.
-#[derive(Debug, thiserror::Error)]
+/// Formatting an error omits response bodies and server-provided messages.
+/// Access those fields explicitly only in a protected diagnostic context.
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
     /// The API answered, but its `return` envelope carried a failure status.
@@ -30,20 +29,9 @@ pub enum Error {
 
     /// The body arrived but could not be decoded into the expected shape.
     ///
-    /// The raw `body` is retained so callers can diagnose an API change.
-    ///
-    /// # Personal data
-    ///
-    /// A Kavenegar response body routinely contains recipient phone numbers,
-    /// and may contain message text — including a one-time password. The body
-    /// is kept out of `Display`, so `error!("{e}")` is safe to log, but it is
-    /// present in `Debug`: treat `error!("{e:?}")` as a log line carrying
-    /// personal data.
-    ///
-    /// The same applies to `source`: a serde message can quote the value it
-    /// rejected, so `Display` reports only the kind of failure and where it
-    /// happened, and the full message is reached through `source()` or
-    /// `Debug`.
+    /// The diagnostic body is empty unless explicitly enabled with
+    /// [`ClientBuilder::diagnostic_bodies`](crate::ClientBuilder::diagnostic_bodies).
+    /// Data errors retain their category and location without rejected values.
     #[error(
         "could not decode the response ({} error at line {}, column {})",
         decode_kind(source),
@@ -51,23 +39,19 @@ pub enum Error {
         source.column()
     )]
     Decode {
-        /// The underlying serde failure.
+        /// The serde failure, with data values removed.
         #[source]
         source: serde_json::Error,
-        /// The raw response body.
+        /// A bounded diagnostic excerpt, empty by default. May include personal data.
         body: String,
     },
 
-    /// The server answered with an error status and a body that was not the
-    /// usual JSON envelope — typically a proxy or gateway page.
-    ///
-    /// As with [`Error::Decode`], `body` may carry personal data and is shown
-    /// by `Debug` but not by `Display`.
-    #[error("server returned HTTP {status} with an unrecognised body")]
+    /// HTTP did not indicate success and no API failure explained it.
+    #[error("server returned HTTP {status} without a matching API failure")]
     UnexpectedStatus {
         /// The HTTP status code.
         status: u16,
-        /// The raw response body.
+        /// A bounded diagnostic excerpt, empty by default. May include personal data.
         body: String,
     },
 
@@ -76,9 +60,48 @@ pub enum Error {
     MissingEntries {
         /// The endpoint that was called.
         method: String,
-        /// The raw response body.
+        /// A bounded diagnostic excerpt, empty by default. May include personal data.
         body: String,
     },
+
+    /// A block response could not be matched to the requested line and numbers.
+    /// Check the line again before acting on any of the unverified results.
+    #[cfg(feature = "line")]
+    #[error("incomplete or mismatched block list response")]
+    IncompleteBlockResults {
+        /// Unverified records for reconciliation. Never use these to authorize a send.
+        results: Vec<crate::line::BlockedResult>,
+    },
+
+    /// Upload succeeded according to the provider, but no usable media GUID
+    /// was returned. Check the media list before uploading the file again.
+    #[cfg(feature = "media")]
+    #[error("upload returned no usable media ID")]
+    UnconfirmedUpload,
+
+    /// The built-in client was configured for HTTPS without a TLS backend.
+    #[error("HTTPS requires the rustls-tls or native-tls feature, or a custom TLS client")]
+    MissingTlsBackend,
+
+    /// The local attempt limit for this client has been reached.
+    /// No HTTP request was sent for this attempt.
+    #[error("local send limit reached")]
+    SendLimitExceeded,
+
+    /// The API claimed success without a complete set of usable receipts. The send may
+    /// already have taken place. Check delivery before considering a retry.
+    #[error("`{method}` returned incomplete or invalid message confirmation")]
+    UnconfirmedSend {
+        /// Sending operation.
+        method: &'static str,
+        /// Positive IDs returned by the provider, in response order. There
+        /// may be gaps, so do not pair these with recipients by position.
+        message_ids: Vec<i64>,
+    },
+
+    /// A successful HTTP response contained invalid UTF-8.
+    #[error("response is not valid UTF-8")]
+    InvalidUtf8,
 
     /// The response body exceeded the size this client will buffer.
     #[error("response body exceeded the {limit} byte limit")]
@@ -97,6 +120,12 @@ pub enum Error {
     },
 }
 
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
 /// Names a serde failure without quoting any of the data it was looking at.
 fn decode_kind(source: &serde_json::Error) -> &'static str {
     match source.classify() {
@@ -109,8 +138,8 @@ fn decode_kind(source: &serde_json::Error) -> &'static str {
 
 impl Error {
     /// Wraps a transport failure, scrubbing the API key from its message.
-    pub(crate) fn transport(source: &reqwest::Error, api_key: &str) -> Self {
-        Error::Http(TransportError::new(source, api_key))
+    pub(crate) fn transport(source: reqwest::Error) -> Self {
+        Error::Http(TransportError::new(&source.without_url()))
     }
 
     pub(crate) fn invalid(parameter: &'static str, reason: impl Into<String>) -> Self {
@@ -144,12 +173,15 @@ impl Error {
     /// `text_to_speech`, attach `local_ids` — Kavenegar does not send a
     /// repeated local id again — before retrying; for a one-time password,
     /// prefer issuing a fresh code over resending the old one.
+    ///
+    /// A retry hint never guarantees idempotence. Reconcile customer changes,
+    /// especially credit transfers and key rotations, before any retry.
     #[must_use]
     pub fn is_retryable(&self) -> bool {
         match self {
             Error::Api(e) => e.status().is_retryable(),
             Error::Http(e) => e.is_timeout() || e.is_connect(),
-            Error::UnexpectedStatus { status, .. } => *status >= 500,
+            Error::UnexpectedStatus { status, .. } => matches!(status, 408 | 429 | 500..=599),
             _ => false,
         }
     }
@@ -184,7 +216,7 @@ pub enum TransportKind {
 }
 
 impl TransportError {
-    fn new(source: &reqwest::Error, api_key: &str) -> Self {
+    fn new(source: &reqwest::Error) -> Self {
         let kind = if source.is_timeout() {
             TransportKind::Timeout
         } else if source.is_connect() {
@@ -197,16 +229,20 @@ impl TransportError {
             TransportKind::Other
         };
 
-        // Take the innermost cause: it describes the real failure without
-        // repeating the URL that the outer layers embed.
-        let mut deepest: &dyn std::error::Error = source;
-        while let Some(next) = deepest.source() {
-            deepest = next;
-        }
-
+        // Custom DNS, proxy and TLS implementations can include full URLs,
+        // headers or arbitrary text in source errors. Keep only a fixed diagnosis.
+        let detail = match kind {
+            TransportKind::Timeout => "request deadline exceeded",
+            TransportKind::Connect => "connection or TLS handshake failed",
+            TransportKind::Redirect => "redirect rejected",
+            TransportKind::Body => "response transfer interrupted",
+            TransportKind::Other if source.is_builder() => "invalid HTTP client configuration",
+            TransportKind::Other if source.is_decode() => "response decoding failed",
+            TransportKind::Other => "HTTP request failed",
+        };
         Self {
             kind,
-            detail: redact(&deepest.to_string(), api_key),
+            detail: detail.into(),
         }
     }
 
@@ -216,7 +252,7 @@ impl TransportError {
         self.kind
     }
 
-    /// The underlying cause, with the API key removed.
+    /// A fixed diagnosis. External transport error strings are discarded.
     #[must_use]
     pub fn detail(&self) -> &str {
         &self.detail
@@ -237,29 +273,23 @@ impl TransportError {
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let what = match self.kind {
-            TransportKind::Connect => "could not connect",
-            TransportKind::Timeout => "timed out",
-            TransportKind::Body => "the connection dropped mid-body",
-            TransportKind::Redirect => "the redirect could not be followed",
-            TransportKind::Other => "the request failed",
-        };
-        write!(f, "{what}: {}", self.detail)
+        f.write_str(&self.detail)
     }
 }
 
 impl std::error::Error for TransportError {}
 
-/// Removes the API key from a string that is about to be shown to a human.
-///
-/// Short keys are dropped rather than matched, so a one- or two-character key
-/// cannot turn every stray character in the message into a redaction.
-pub(crate) fn redact(text: &str, api_key: &str) -> String {
-    if api_key.len() < 8 {
-        return text.to_owned();
+/// Withhold the text if it echoes a secret. Check before truncating, even for
+/// short keys. This avoids partial disclosures and unbounded replacement growth.
+pub(crate) fn redact<'a>(text: &'a str, secret: &str) -> &'a str {
+    if !secret.is_empty() && text.contains(secret) {
+        "[REDACTED]"
+    } else {
+        text
     }
-    text.replace(api_key, "[REDACTED]")
 }
+
+const MAX_MESSAGE_CHARS: usize = 512;
 
 /// Makes server-supplied text safe to put in a log line.
 ///
@@ -272,7 +302,7 @@ pub(crate) fn printable(text: &str, max_chars: usize) -> String {
         .chars()
         .take(max_chars)
         .map(|c| {
-            let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            let bidi = matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
             if c.is_control() || bidi { ' ' } else { c }
         })
         .collect();
@@ -286,7 +316,7 @@ pub(crate) fn printable(text: &str, max_chars: usize) -> String {
 ///
 /// Kavenegar answers with HTTP 200 more often than not, carrying the real
 /// outcome in the body, so this is the error you will match on most.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ApiError {
     status: ApiStatus,
     message: String,
@@ -297,7 +327,7 @@ impl ApiError {
     pub fn new(status: impl Into<ApiStatus>, message: impl Into<String>) -> Self {
         Self {
             status: status.into(),
-            message: message.into(),
+            message: printable(&message.into(), MAX_MESSAGE_CHARS),
         }
     }
 
@@ -313,10 +343,19 @@ impl ApiError {
         self.status.code()
     }
 
-    /// The message Kavenegar sent, verbatim (usually Persian).
+    /// The bounded, sanitised server message. It can contain personal data.
+    /// Always empty for customer administration operations.
     #[must_use]
     pub fn message(&self) -> &str {
         &self.message
+    }
+}
+
+impl fmt::Debug for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ApiError")
+            .field("status", &self.status)
+            .finish_non_exhaustive()
     }
 }
 
@@ -327,110 +366,130 @@ impl fmt::Display for ApiError {
             "kavenegar error {}: {}",
             self.status.code(),
             self.status.describe()
-        )?;
-        if !self.message.is_empty() {
-            write!(f, " ({})", self.message)?;
-        }
-        Ok(())
+        )
     }
 }
 
 impl std::error::Error for ApiError {}
 
-macro_rules! api_status {
-    ($( $variant:ident = $code:literal, $desc:literal; )*) => {
-        /// Status codes carried in the `return.status` field.
-        ///
-        /// Codes this crate does not name are preserved in [`ApiStatus::Other`],
-        /// so a newly introduced server-side code never becomes a decode failure.
+macro_rules! status_codes {
+    ($(#[$meta:meta])* $name:ident($number:ty) { $( $variant:ident = $code:literal, $desc:literal; )* }) => {
+        $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         #[non_exhaustive]
-        pub enum ApiStatus {
+        pub enum $name {
             $(
                 #[doc = $desc]
                 $variant,
             )*
             /// A code this crate does not recognise.
-            Other(i32),
+            Other($number),
         }
 
-        impl ApiStatus {
+        impl $name {
             /// The numeric code as sent by the API.
-            pub fn code(self) -> i32 {
+            pub fn code(self) -> $number {
                 match self {
-                    $( ApiStatus::$variant => $code, )*
-                    ApiStatus::Other(c) => c,
+                    $( $name::$variant => $code, )*
+                    $name::Other(c) => c,
                 }
             }
 
             /// A short English explanation of the code.
             pub fn describe(self) -> &'static str {
                 match self {
-                    $( ApiStatus::$variant => $desc, )*
-                    ApiStatus::Other(_) => "unrecognised status code",
+                    $( $name::$variant => $desc, )*
+                    $name::Other(_) => "unrecognised status code",
                 }
             }
         }
 
-        impl From<i32> for ApiStatus {
-            fn from(code: i32) -> Self {
+        impl From<$number> for $name {
+            fn from(code: $number) -> Self {
                 match code {
-                    $( $code => ApiStatus::$variant, )*
-                    other => ApiStatus::Other(other),
+                    $( $code => $name::$variant, )*
+                    other => $name::Other(other),
                 }
             }
         }
     };
 }
 
-api_status! {
-    Ok = 200, "request completed successfully";
-    MissingParameters = 400, "the request is missing required parameters";
-    AccountInactive = 401, "the account is not active";
-    OperationFailed = 402, "the operation could not be completed";
-    InvalidApiKey = 403, "the API key is invalid or revoked";
-    MethodNotFound = 404, "no such API method";
-    MethodNotAllowed = 405, "the method was called with the wrong HTTP verb";
-    EmptyParameters = 406, "one or more required parameters were empty";
-    AccessDenied = 407, "access denied; the method requires an IP allowlist entry";
-    ServerBusy = 409, "the Kavenegar server is temporarily unavailable";
-    InvalidReceptor = 411, "the recipient number is invalid";
-    InvalidSender = 412, "the sender line is invalid";
-    InvalidMessage = 413, "the message is empty or longer than the allowed limit";
-    BatchTooLarge = 414, "the batch exceeds the per-call limit";
-    IndexOutOfRange = 415, "the start index is beyond the total record count";
-    IpMismatch = 416, "the calling IP does not match the allowlist";
-    InvalidDate = 417, "the date is malformed or outside the accepted window";
-    InsufficientCredit = 418, "the account has insufficient credit";
-    ArrayLengthMismatch = 419, "the supplied arrays have differing lengths";
-    LinksNotPermitted = 420, "this account may not put links in a message body";
-    InvalidCharacters = 422, "the data contains characters that cannot be processed";
-    TemplateNotFound = 424, "no approved verification template has that name";
-    ServicePlanRequired = 426, "this method requires the advanced service plan";
-    LineAccessRequired = 427, "using this line requires an access level to be granted";
-    TokenNotDialable = 428, "a voice call cannot read out a non-numeric token";
-    IpRateLimited = 429, "too many requests from this IP";
-    AccountNotVerified = 430, "the account has not completed identity verification";
-    InvalidCodeStructure = 431, "a token contains a newline, space, underscore or separator";
-    TokenNotInTemplate = 432, "the token parameter does not appear in the template";
-    IpThrottled = 451, "the IP is throttled for exceeding the request limit";
-    TestSendOnly = 501, "a trial account may only send to its own owner";
-    TooManyNumbers = 604, "too many numbers in one call; the limit is 200";
-    InvalidTag = 607, "the supplied tag name is invalid";
-    MediaRequired = 800, "a media file is required for this request";
-    MediaInvalid = 801, "the media file is invalid or cannot be processed";
-    MediaTooLarge = 802, "the media file exceeds the size limit";
-    MediaBadAspectRatio = 803, "the media file's aspect ratio is not allowed";
-    MediaTooLong = 804, "the media file's duration exceeds the limit";
-    MediaUploadDenied = 805, "this account may not upload media";
-    MediaQuotaExceeded = 806, "the media upload quota has been used up";
-    MediaDuplicate = 807, "this media file has already been uploaded";
-    MediaIdInvalid = 808, "the media identifier is invalid";
-    MediaNotFound = 809, "no media file with that identifier exists";
-    MediaPendingReview = 810, "the media file is still awaiting moderation";
-    MediaRejected = 811, "the media file was rejected by moderation";
-    MediaNotAllowedByPolicy = 812, "the selected policy does not permit media";
-    MediaLineUnsupported = 813, "only domestic messenger lines can send media";
+#[cfg(any(feature = "sms", feature = "verify", feature = "call"))]
+pub(crate) use status_codes;
+
+status_codes! {
+    /// Status codes carried in the `return.status` field.
+    ///
+    /// Codes this crate does not name are preserved in [`ApiStatus::Other`],
+    /// so a newly introduced server-side code never becomes a decode failure.
+    ApiStatus(i32) {
+        Ok = 200, "request completed successfully";
+        MissingParameters = 400, "the request is missing required parameters";
+        AccountInactive = 401, "the account is not active";
+        OperationFailed = 402, "the operation could not be completed";
+        InvalidApiKey = 403, "the API key is invalid or revoked";
+        MethodNotFound = 404, "no such API method";
+        MethodNotAllowed = 405, "the method was called with the wrong HTTP verb";
+        EmptyParameters = 406, "one or more required parameters were empty";
+        AccessDenied = 407, "access denied; the method requires an IP allowlist entry";
+        ServerBusy = 409, "the Kavenegar server is temporarily unavailable";
+        InvalidReceptor = 411, "the recipient number is invalid";
+        InvalidSender = 412, "the sender line is invalid";
+        InvalidMessage = 413, "the message is empty or longer than the allowed limit";
+        BatchTooLarge = 414, "the batch exceeds the per-call limit";
+        IndexOutOfRange = 415, "the start index is beyond the total record count";
+        IpMismatch = 416, "the calling IP does not match the allowlist";
+        InvalidDate = 417, "the date is malformed or outside the accepted window";
+        InsufficientCredit = 418, "the account has insufficient credit";
+        ArrayLengthMismatch = 419, "the supplied arrays have differing lengths";
+        LinksNotPermitted = 420, "this account may not put links in a message body";
+        InvalidCharacters = 422, "the data contains characters that cannot be processed";
+        TemplateNotFound = 424, "no approved verification template has that name";
+        ServicePlanRequired = 426, "this method requires the advanced service plan";
+        LineAccessRequired = 427, "using this line requires an access level to be granted";
+        TokenNotDialable = 428, "a voice call cannot read out a non-numeric token";
+        IpRateLimited = 429, "too many requests from this IP";
+        AccountNotVerified = 430, "the account has not completed identity verification";
+        InvalidCodeStructure = 431, "a token contains a newline, space, underscore or separator";
+        TokenNotInTemplate = 432, "the token parameter does not appear in the template";
+        RecordNotFound = 449, "no matching record was found";
+        IpThrottled = 451, "the IP is throttled for exceeding the request limit";
+        TestSendOnly = 501, "a trial account may only send to its own owner";
+        DuplicateUsername = 502, "the customer username is already in use";
+        DuplicateLocalId = 503, "the customer local ID is already in use";
+        PricingBelowParent = 504, "the customer tariff is below the parent tariff";
+        ParentExpired = 505, "the parent service has expired";
+        PricingChangeRestricted = 506, "changing plans requires a balance below 1000 rials";
+        DuplicateMobile = 507, "the customer mobile number is already in use";
+        DuplicateAutoReplyKey = 601, "the automatic message key is already in use";
+        DuplicateTemplateName = 602, "the template name is already in use";
+        AutoReplyUnavailable = 603, "automatic replies are unavailable for this line";
+        TooManyNumbers = 604, "too many numbers in one call; the limit is 200";
+        InvalidTag = 607, "the supplied tag name is invalid";
+        InvalidSourceType = 703, "the template source type is invalid";
+        InvalidSendMethod = 704, "the template send method is invalid";
+        InvalidSendPriority = 705, "the template send priority is invalid";
+        InvalidTemplateName = 706, "the template name is invalid";
+        InvalidTemplateText = 707, "the template SMS text is invalid";
+        InvalidTemplateVoice = 708, "the template voice message is invalid";
+        InvalidSwitchTtl = 709, "the template fallback interval is invalid";
+        InvalidTemplateToken = 710, "the template token is invalid";
+        MediaRequired = 800, "a media file is required for this request";
+        MediaInvalid = 801, "the media file is invalid or cannot be processed";
+        MediaTooLarge = 802, "the media file exceeds the size limit";
+        MediaBadAspectRatio = 803, "the media file's aspect ratio is not allowed";
+        MediaTooLong = 804, "the media file's duration exceeds the limit";
+        MediaUploadDenied = 805, "this account may not upload media";
+        MediaQuotaExceeded = 806, "the media upload quota has been used up";
+        MediaDuplicate = 807, "this media file has already been uploaded";
+        MediaIdInvalid = 808, "the media identifier is invalid";
+        MediaNotFound = 809, "no media file with that identifier exists";
+        MediaPendingReview = 810, "the media file is still awaiting moderation";
+        MediaRejected = 811, "the media file was rejected by moderation";
+        MediaNotAllowedByPolicy = 812, "the selected policy does not permit media";
+        MediaLineUnsupported = 813, "only domestic messenger lines can send media";
+    }
 }
 
 impl ApiStatus {
@@ -468,6 +527,21 @@ mod tests {
         assert_eq!(ApiStatus::from(200), ApiStatus::Ok);
         assert_eq!(ApiStatus::from(418), ApiStatus::InsufficientCredit);
         assert_eq!(ApiStatus::InvalidApiKey.code(), 403);
+    }
+
+    #[test]
+    fn administration_and_template_errors_are_not_http_retry_hints() {
+        for code in [449]
+            .into_iter()
+            .chain(502..=507)
+            .chain(601..=603)
+            .chain(703..=710)
+        {
+            let status = ApiStatus::from(code);
+            assert!(!matches!(status, ApiStatus::Other(_)));
+            assert_eq!(status.code(), code);
+            assert!(!status.is_retryable());
+        }
     }
 
     #[test]

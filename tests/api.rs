@@ -55,6 +55,24 @@ impl Stub {
             .unwrap()
     }
 
+    fn assert_post(&self, path: &str, expected: &[(&str, &str)]) {
+        let request = self.last_request();
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(
+            headers.starts_with(&format!("POST /test-key/{path}.json ")),
+            "{headers}"
+        );
+        let mut fields: Vec<_> = url::form_urlencoded::parse(body.as_bytes()).collect();
+        fields.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        let actual: Vec<_> = fields
+            .iter()
+            .map(|(k, v)| (k.as_ref(), v.as_ref()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
     fn last_request(&self) -> String {
         self.requests.lock().unwrap().last().cloned().unwrap()
     }
@@ -165,6 +183,7 @@ async fn a_null_entries_list_is_empty_not_an_error() {
 
     let found = stub.client().sms().latest_outbox().await.unwrap();
     assert!(found.is_empty());
+    stub.assert_post("sms/latestoutbox", &[]);
 }
 
 #[tokio::test]
@@ -183,6 +202,14 @@ async fn lookup_accepts_a_bare_entries_object() {
         .await
         .unwrap();
 
+    stub.assert_post(
+        "verify/lookup",
+        &[
+            ("receptor", "09177788155"),
+            ("template", "verify-login"),
+            ("token", "48391"),
+        ],
+    );
     assert_eq!(sent.message_id, 1);
     assert_eq!(sent.status, MessageStatus::Sent);
 }
@@ -216,7 +243,7 @@ async fn a_gateway_page_is_reported_as_an_unexpected_status() {
     match err {
         Error::UnexpectedStatus { status, ref body } => {
             assert_eq!(status, 502);
-            assert!(body.contains("Bad Gateway"));
+            assert!(body.is_empty());
         }
         other => panic!("expected an unexpected-status error, got {other:?}"),
     }
@@ -345,19 +372,28 @@ async fn media_lookups_use_the_documented_verbs() {
     .await;
     let client = stub.client();
 
-    client.media().get("3fa85f64").await.unwrap();
+    client
+        .media()
+        .get("3fa85f64-5717-4562-b3fc-2c963f66afa6")
+        .await
+        .unwrap();
     assert!(
         stub.last_request()
-            .starts_with("GET /test-key/media/get.json?id=3fa85f64 "),
+            .starts_with("GET /test-key/media/get.json?id=3fa85f64-5717-4562-b3fc-2c963f66afa6 "),
         "{}",
         stub.last_request()
     );
 
-    let gone = client.media().delete("3fa85f64").await.unwrap();
+    let gone = client
+        .media()
+        .delete("3fa85f64-5717-4562-b3fc-2c963f66afa6")
+        .await
+        .unwrap();
     assert!(gone.deleted);
     assert!(
-        stub.last_request()
-            .starts_with("DELETE /test-key/media/delete.json?id=3fa85f64 "),
+        stub.last_request().starts_with(
+            "DELETE /test-key/media/delete.json?id=3fa85f64-5717-4562-b3fc-2c963f66afa6 "
+        ),
         "{}",
         stub.last_request()
     );
@@ -405,10 +441,23 @@ async fn adding_a_template_decodes_the_documented_response() {
             kavenegar::SourceType::Website,
             kavenegar::SendMethod::Sms,
         )
+        .source_url("https://example.com")
+        .source_name("Example")
         .text_message("کد ورود شما %token است")
         .await
         .unwrap();
 
+    stub.assert_post(
+        "verify/addtemplate",
+        &[
+            ("name", "LoginOtp"),
+            ("sourceType", "0"),
+            ("sendMethod", "1"),
+            ("sourceUrl", "https://example.com"),
+            ("sourceName", "Example"),
+            ("textMessage", "کد ورود شما %token است"),
+        ],
+    );
     assert_eq!(template.id, 12345);
     assert_eq!(template.primary_line_number, "10004346");
     assert_eq!(template.switch_ttl, 2);
@@ -418,7 +467,7 @@ async fn adding_a_template_decodes_the_documented_response() {
 async fn send_array_posts_json_arrays_and_documented_names() {
     let stub = Stub::start(
         "200 OK",
-        r#"{"return":{"status":200,"message":"تایید شد"},"entries":[]}"#,
+        r#"{"return":{"status":200,"message":"تایید شد"},"entries":[{"messageid":1},{"messageid":2}]}"#,
     )
     .await;
 
@@ -466,6 +515,10 @@ async fn inbox_records_carry_no_delivery_status() {
         .unwrap();
 
     assert_eq!(page.len(), 1);
+    stub.assert_post(
+        "sms/inboxpaged",
+        &[("linenumber", "3000202030"), ("isread", "0")],
+    );
     assert_eq!(page.page_size, 200);
     assert_eq!(page[0].status, MessageStatus::Unknown);
     assert_eq!(page.next_page(), None);
@@ -482,4 +535,170 @@ async fn an_unknown_status_code_still_surfaces_as_an_api_error() {
     let err = stub.client().account().info().await.unwrap_err();
 
     assert_eq!(err.api_status(), Some(ApiStatus::Other(9999)));
+}
+
+#[tokio::test]
+async fn conflicting_envelopes_never_report_success() {
+    for (status, code, transient) in [
+        ("302 Found", 302, false),
+        ("400 Bad Request", 400, false),
+        ("408 Request Timeout", 408, true),
+        ("429 Too Many Requests", 429, true),
+        ("502 Bad Gateway", 502, true),
+    ] {
+        let stub = Stub::start(
+            status,
+            r#"{"return":{"status":200},"entries":{"remaincredit":42}}"#,
+        )
+        .await;
+        let err = stub.client().account().info().await.unwrap_err();
+        assert!(matches!(err, Error::UnexpectedStatus { status, .. } if status == code));
+        assert_eq!(err.is_retryable(), transient);
+    }
+    let stub = Stub::start("403 Forbidden", r#"{"return":{"status":403}}"#).await;
+    assert_eq!(
+        stub.client()
+            .account()
+            .info()
+            .await
+            .unwrap_err()
+            .api_status(),
+        Some(ApiStatus::InvalidApiKey)
+    );
+}
+
+#[tokio::test]
+async fn one_record_endpoints_reject_bad_envelopes_and_wrong_cardinality() {
+    for bad in [
+        r#"{"return":{},"entries":{}}"#,
+        r#"{"return":{"status":200},"entries":[]}"#,
+        r#"{"return":{"status":200},"entries":[{},{}]}"#,
+        r#"{"return":{"status":200},"entries":[1,2,"master"]}"#,
+    ] {
+        let stub = Stub::start("200 OK", bad).await;
+        assert!(matches!(
+            stub.client().account().info().await,
+            Err(Error::Decode { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn account_settings_have_one_value_per_parameter() {
+    use kavenegar::Toggle;
+    let stub = Stub::start("200 OK", r#"{"return":{"status":200},"entries":{}}"#).await;
+    stub.client()
+        .account()
+        .update_config()
+        .debug_mode(Toggle::Enabled)
+        .debug_mode(Toggle::Disabled)
+        .api_logs(Toggle::JustFaults)
+        .default_sender("1000")
+        .min_credit_alarm(1234)
+        .resend_failed(Toggle::Disabled)
+        .await
+        .unwrap();
+    stub.assert_post(
+        "account/config",
+        &[
+            ("debugmode", "disabled"),
+            ("apilogs", "justfaults"),
+            ("defaultsender", "1000"),
+            ("mincreditalarm", "1234"),
+            ("resendfailed", "disabled"),
+        ],
+    );
+}
+
+#[cfg(feature = "utils")]
+#[tokio::test]
+async fn server_clock_and_credit_need_no_parameters() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":{"unixtime":"123"}}"#,
+    )
+    .await;
+    assert_eq!(
+        stub.client().utils().server_time().await.unwrap().unix_time,
+        123
+    );
+    stub.assert_post("utils/getdate", &[]);
+
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":{"remaincredit":42}}"#,
+    )
+    .await;
+    assert_eq!(
+        stub.client()
+            .account()
+            .info()
+            .await
+            .unwrap()
+            .remaining_credit,
+        42
+    );
+    stub.assert_post("account/info", &[]);
+}
+
+#[tokio::test]
+async fn a_missing_balance_is_not_zero() {
+    for body in [
+        r#"{"return":{"status":200},"entries":{}}"#,
+        r#"{"return":{"status":200},"entries":{"remaincredit":null}}"#,
+        r#"{"return":{"status":200},"entries":{"remaincredit":""}}"#,
+        r#"{"return":{"status":200},"entries":{"remaincredit":123.5}}"#,
+    ] {
+        let stub = Stub::start("200 OK", body).await;
+        assert!(matches!(
+            stub.client().account().info().await,
+            Err(Error::Decode { .. })
+        ));
+    }
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":{"remaincredit":"0"}}"#,
+    )
+    .await;
+    assert_eq!(
+        stub.client()
+            .account()
+            .info()
+            .await
+            .unwrap()
+            .remaining_credit,
+        0
+    );
+}
+
+#[tokio::test]
+async fn quoted_status_and_null_message_still_check_http_and_api_status() {
+    let body = r#"{"return":{"status":"200","message":null},"entries":[{"messageid":"987654"}]}"#;
+    let stub = Stub::start("200 OK", body).await;
+    let sent = stub.client().sms().send(["0912"], "test").await.unwrap();
+    assert_eq!(sent[0].message_id, 987654);
+    let fail = Stub::start("502 Bad Gateway", body).await;
+    assert!(matches!(
+        fail.client().sms().send(["0912"], "test").await,
+        Err(Error::UnexpectedStatus { status: 502, .. })
+    ));
+    let denied = Stub::start(
+        "403 Forbidden",
+        r#"{"return":{"status":"403","message":null}}"#,
+    )
+    .await;
+    let err = denied.client().account().info().await.unwrap_err();
+    assert_eq!(err.api_status(), Some(ApiStatus::InvalidApiKey));
+    for raw in [
+        r#"{"return":{"status":null}}"#,
+        r#"{"return":{"status":true}}"#,
+        r#"{"return":{"status":"200.0"}}"#,
+        r#"{"return":{"status":"4294967496"}}"#,
+    ] {
+        let stub = Stub::start("200 OK", raw).await;
+        assert!(matches!(
+            stub.client().sms().status([1]).await,
+            Err(Error::Decode { .. })
+        ));
+    }
 }

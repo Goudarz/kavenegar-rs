@@ -9,13 +9,13 @@
 //! same connection pool.
 //!
 //! ```no_run
+//! # #[cfg(feature = "sms")]
+//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! use kavenegar::Kavenegar;
-//!
-//! # async fn run() -> Result<(), kavenegar::Error> {
-//! let client = Kavenegar::new(std::env::var("KAVENEGAR_API_KEY").unwrap());
+//! let client = Kavenegar::builder(std::env::var("KAVENEGAR_API_KEY")?).build()?;
 //!
 //! let sent = client.sms().send(["09177788155"], "سلام دنیا").await?;
-//! println!("queued as {}", sent[0].message_id);
+//! for msg in sent { println!("queued as {}", msg.message_id); }
 //! # Ok(())
 //! # }
 //! ```
@@ -26,12 +26,13 @@
 //! `await` the builder itself — there is no separate `send()` step.
 //!
 //! ```no_run
-//! # use kavenegar::MessageType;
+//! # #[cfg(feature = "sms")]
 //! # async fn run(client: kavenegar::Kavenegar) -> Result<(), kavenegar::Error> {
+//! # use kavenegar::MessageType;
 //! let sent = client
 //!     .sms()
 //!     .send(["09177788155"], "کد شما: ۱۲۳۴")
-//!     .sender("10004346")
+//!     .sender("30004346")
 //!     .message_type(MessageType::Flash)
 //!     .tag("signup")
 //!     .await?;
@@ -41,11 +42,12 @@
 //!
 //! # One-time passwords
 //!
-//! Prefer [`verify().lookup()`] over a plain SMS for sign-in codes: it uses a
+//! Prefer `verify().lookup()` over a plain SMS for sign-in codes: it uses a
 //! template approved in your panel, needs no dedicated line, and still reaches
 //! recipients who have opted out of bulk messaging.
 //!
 //! ```no_run
+//! # #[cfg(feature = "verify")]
 //! # async fn run(client: kavenegar::Kavenegar) -> Result<(), kavenegar::Error> {
 //! let sent = client.verify().lookup("09177788155", "verify-login", "48391").await?;
 //! # Ok(())
@@ -58,14 +60,16 @@
 //! so match on [`Error::Api`] rather than on the HTTP status.
 //!
 //! ```no_run
+//! # #[cfg(feature = "sms")]
 //! # use kavenegar::{ApiStatus, Error};
+//! # #[cfg(feature = "sms")]
 //! # async fn run(client: kavenegar::Kavenegar) -> Result<(), Error> {
 //! match client.sms().send(["09177788155"], "سلام").await {
-//!     Ok(sent) => println!("queued as {}", sent[0].message_id),
+//!     Ok(sent) => println!("{} message(s) queued", sent.len()),
 //!     Err(Error::Api(e)) if e.status() == ApiStatus::InsufficientCredit => {
-//!         eprintln!("top up the account: {}", e.message());
+//!         eprintln!("top up the account");
 //!     }
-//!     Err(e) if e.is_retryable() => eprintln!("transient failure, try again: {e}"),
+//!     Err(e) if e.is_retryable() => eprintln!("check delivery before retrying: {e}"),
 //!     Err(e) => return Err(e),
 //! }
 //! # Ok(())
@@ -74,38 +78,55 @@
 //!
 //! # Cargo features
 //!
-//! Everything is on by default. To compile only what you call, opt out of the
+//! To compile only what you call, opt out of the
 //! defaults and name the services you want — remembering to keep a TLS backend:
 //!
 //! ```toml
-//! kavenegar = { version = "0.1", default-features = false, features = ["sms", "verify", "rustls-tls"] }
+//! kavenegar = { version = "0.2", default-features = false, features = ["sms", "verify", "rustls-tls"] }
 //! ```
 //!
 //! | Feature | Default | What it enables |
 //! | --- | --- | --- |
-//! | `full` | yes | Every service below. |
-//! | `sms` | yes | [`Kavenegar::sms`] — sending, status, history, inbox. |
-//! | `verify` | yes | [`Kavenegar::verify`] — one-time passwords and templates. |
-//! | `call` | yes | [`Kavenegar::call`] — text-to-speech voice calls. |
-//! | `account` | yes | [`Kavenegar::account`] — credit, expiry, settings. |
-//! | `line` | yes | [`Kavenegar::line`] — the blocked-recipient list. |
-//! | `media` | yes | [`Kavenegar::media`] — file upload. Adds `multipart`. |
-//! | `utils` | yes | [`Kavenegar::utils`] — server time. |
+//! | `full` | yes | All standard services. |
+//! | `sms` | yes | `Kavenegar::sms` — sending, status, history, inbox. |
+//! | `verify` | yes | `Kavenegar::verify` — one-time passwords and templates. |
+//! | `call` | yes | `Kavenegar::call` — text-to-speech voice calls. |
+//! | `account` | yes | `Kavenegar::account` — credit, expiry, settings. |
+//! | `line` | yes | `Kavenegar::line` — the blocked-recipient list. |
+//! | `media` | yes | `Kavenegar::media` — file upload. Adds `multipart`. |
+//! | `utils` | yes | `Kavenegar::utils` — server time. |
 //! | `rustls-tls` | yes | TLS through `rustls`; no system OpenSSL needed. |
 //! | `native-tls` | no | TLS through the platform's own stack. |
 //!
-//! Dropping `media` is the only choice that removes a real dependency
-//! (`multipart`); the rest mainly trim compile time.
-//!
-//! [`verify().lookup()`]: VerifyService::lookup
+//! `media` enables multipart support.
 
-#![doc(html_root_url = "https://docs.rs/kavenegar/0.1.0")]
+#![doc(html_root_url = "https://docs.rs/kavenegar/0.2.0")]
 #![warn(missing_debug_implementations, rust_2018_idioms)]
 // `doc_auto_cfg` was folded into `doc_cfg` in Rust 1.92 and naming it is now a
 // hard error on the nightly docs.rs builds with.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 // Test code may assert loudly; library code may not.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+// Many request builders and API records hold personal data. Opt in to
+// field-level debugging only for types whose fields are safe to log.
+#[cfg(any(
+    feature = "account",
+    feature = "line",
+    feature = "media",
+    feature = "sms",
+    feature = "utils",
+    feature = "verify"
+))]
+macro_rules! private_debug {
+    ($($t:ty),+) => {$(
+        impl std::fmt::Debug for $t {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(concat!(stringify!($t), " { <redacted> }"))
+            }
+        }
+    )+};
+}
 
 mod check;
 pub mod client;
@@ -138,7 +159,7 @@ pub use crate::page::{Page, PageMeta};
 
 #[cfg(any(feature = "sms", feature = "verify", feature = "call"))]
 #[doc(inline)]
-pub use crate::models::{Message, MessageStatus};
+pub use crate::models::{CancellationReason, Message, MessageStatus};
 
 #[cfg(feature = "account")]
 #[doc(inline)]

@@ -13,7 +13,7 @@ use crate::de::{lenient_i64, lenient_opt_string, lenient_string};
 /// Not every endpoint fills every field: `status.json` returns only the
 /// identifier and status, and the inbox endpoints return no status at all, so
 /// missing fields fall back to their defaults rather than failing to decode.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct Message {
     /// Kavenegar's identifier for the message.
@@ -62,6 +62,18 @@ pub struct Message {
     pub local_id: Option<String>,
 }
 
+// A lookup response often echoes the OTP in the message body.
+impl std::fmt::Debug for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Message")
+            .field("message_id", &self.message_id)
+            .field("status", &self.status)
+            .field("date", &self.date)
+            .field("cost", &self.cost)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Delivery state of a message.
 ///
 /// Unknown codes are preserved in [`MessageStatus::Other`] so a new
@@ -93,7 +105,8 @@ pub enum MessageStatus {
     Blocked,
     /// An incoming message (50). Not in the current published table.
     Received,
-    /// The message id was not valid (100).
+    /// The identifier cannot be resolved (100). This also happens after
+    /// the provider's status lookup window expires.
     Invalid,
     /// A state this crate does not recognise.
     Other(i64),
@@ -126,7 +139,8 @@ impl MessageStatus {
         self == MessageStatus::Delivered
     }
 
-    /// Whether the message failed for good and will not progress further.
+    /// Whether the provider reported a final failure. An expired or invalid
+    /// identifier says nothing about delivery and returns `false` here.
     #[must_use]
     pub fn is_final_failure(self) -> bool {
         matches!(
@@ -135,7 +149,6 @@ impl MessageStatus {
                 | MessageStatus::Undelivered
                 | MessageStatus::Canceled
                 | MessageStatus::Blocked
-                | MessageStatus::Invalid
         )
     }
 
@@ -211,6 +224,33 @@ impl std::fmt::Display for MessageStatus {
     }
 }
 
+crate::error::status_codes! {
+    /// Cancellation and non-delivery reasons from table 4 of the
+    /// [REST reference](https://kavenegar.com/rest.html). Convert the separate
+    /// reason code with `CancellationReason::from(code)`. Message status codes
+    /// use a different numbering scheme.
+    CancellationReason(i32) {
+        NotCanceled = 0, "the message was not canceled";
+        OperatorRejected = 1, "the operator rejected the message";
+        AttemptsExceeded = 2, "the attempt limit was reached";
+        OperatorError = 4, "the operator could not process the message";
+        DebugMode = 12, "debug mode was enabled";
+        RecipientBlocked = 13, "the recipient was blocked";
+        InvalidSender = 17, "invalid sender address";
+        SenderBlocked = 18, "the sender was blocked";
+        DuplicateLocalId = 19, "duplicate local ID";
+        DuplicateLimit = 20, "too many duplicate requests";
+        ProviderUndelivered = 22, "the provider could not deliver the message";
+        InvalidRecipient = 24, "invalid recipient number";
+        InvalidText = 25, "invalid message text";
+        InvalidTime = 26, "sending at this time was not allowed";
+        AccountDuplicateRule = 30, "account duplicate protection";
+        LineDuplicateRule = 31, "line duplicate protection";
+        TemplateDuplicateRule = 32, "template duplicate protection";
+        AttackProtection = 33, "attack protection";
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,7 +300,27 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_reasons_are_independent_of_delivery_status() {
+        for code in [
+            0, 1, 2, 4, 12, 13, 17, 18, 19, 20, 22, 24, 25, 26, 30, 31, 32, 33,
+        ] {
+            let reason = CancellationReason::from(code);
+            assert!(!matches!(reason, CancellationReason::Other(_)));
+            assert_eq!(reason.code(), code);
+        }
+        assert_eq!(
+            CancellationReason::from(19),
+            CancellationReason::DuplicateLocalId
+        );
+        assert_eq!(
+            CancellationReason::from(999),
+            CancellationReason::Other(999)
+        );
+    }
+
+    #[test]
     fn status_predicates_partition_states() {
+        assert!(!MessageStatus::from(100).is_final_failure());
         assert!(MessageStatus::Queued.is_pending());
         assert!(MessageStatus::Blocked.is_final_failure());
         assert!(!MessageStatus::Delivered.is_final_failure());

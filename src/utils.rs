@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::client::{Kavenegar, Verb};
-use crate::de::{lenient_i64, lenient_string};
+use crate::de::{lenient_i64, lenient_string, required_i64};
 use crate::error::Result;
 
 const MODULE: &str = "utils";
@@ -45,7 +45,7 @@ impl<'a> UtilsService<'a> {
 }
 
 /// The Kavenegar server's current date and time.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct ServerTime {
     /// The time formatted by the server, in Persian.
@@ -70,9 +70,11 @@ pub struct ServerTime {
     #[serde(default, deserialize_with = "lenient_i64")]
     pub second: i64,
     /// The same instant as a Unix timestamp in seconds.
-    #[serde(rename = "unixtime", default, deserialize_with = "lenient_i64")]
+    #[serde(rename = "unixtime", deserialize_with = "required_i64")]
     pub unix_time: i64,
 }
+
+private_debug!(ServerTime);
 
 #[cfg(test)]
 mod tests {

@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 use std::time::Duration;
+use zeroize::{Zeroize, Zeroizing};
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -30,7 +31,8 @@ use serde_json::value::RawValue;
 ))]
 use serde::de::DeserializeOwned;
 
-use crate::error::{ApiError, ApiStatus, Error, Result, printable, redact};
+use crate::de::Object;
+use crate::error::{ApiError, ApiStatus, Error, Result, redact};
 #[cfg(any(feature = "sms", feature = "verify", feature = "line"))]
 use crate::page::{Page, PageMeta};
 
@@ -58,6 +60,13 @@ pub const DEFAULT_BASE_URL: &str = "https://api.kavenegar.com/v1";
 /// so a hostile or broken endpoint cannot exhaust memory.
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Ceiling on combined form values before percent encoding. Multipart
+/// files have their own limits.
+pub const MAX_FORM_INPUT_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum records per list or page, independent of the wire size limit.
+pub const MAX_RESPONSE_ITEMS: usize = 50_000;
+
 /// A boxed future, returned when awaiting a request builder.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
@@ -70,10 +79,11 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T
 /// # Examples
 ///
 /// ```no_run
+/// # #[cfg(feature = "sms")]
 /// # async fn run() -> Result<(), kavenegar::Error> {
 /// let client = kavenegar::Kavenegar::new("your-api-key");
 /// let sent = client.sms().send(["09177788155"], "سلام").await?;
-/// println!("message id: {}", sent[0].message_id);
+/// for msg in sent { println!("message id: {}", msg.message_id); }
 /// # Ok(())
 /// # }
 /// ```
@@ -83,9 +93,10 @@ pub struct Kavenegar {
 }
 
 struct Inner {
-    api_key: String,
+    api_key: Zeroizing<String>,
     base_url: String,
     http: reqwest::Client,
+    diagnostic_bodies: bool,
 }
 
 impl Kavenegar {
@@ -110,10 +121,11 @@ impl Kavenegar {
     /// a pre-configured [`reqwest::Client`].
     pub fn builder(api_key: impl Into<String>) -> ClientBuilder {
         ClientBuilder {
-            api_key: api_key.into(),
+            api_key: Zeroizing::new(api_key.into()),
             base_url: DEFAULT_BASE_URL.to_owned(),
             timeout: Some(Duration::from_secs(30)),
             http: None,
+            diagnostic_bodies: false,
         }
     }
 
@@ -181,7 +193,7 @@ impl Kavenegar {
 
     /// Runs a request whose `entries` is a list, mapping a missing or null
     /// `entries` to an empty vector.
-    #[cfg(any(feature = "sms", feature = "call", feature = "line"))]
+    #[cfg(any(feature = "sms", feature = "line", feature = "call"))]
     pub(crate) async fn call_list<T: DeserializeOwned>(
         &self,
         verb: Verb,
@@ -189,11 +201,11 @@ impl Kavenegar {
         method: &str,
         params: Vec<(&'static str, String)>,
     ) -> Result<Vec<T>> {
-        let (status, body) = self.fetch(verb, module, method, params).await?;
-        let envelope = self.envelope(status, &body)?;
+        let response = self.fetch(verb, module, method, params).await?;
+        let envelope = response.envelope()?;
         match envelope.entries {
             None => Ok(Vec::new()),
-            Some(raw) => self.decode_list(raw, &body),
+            Some(raw) => response.decode_list(raw),
         }
     }
 
@@ -210,12 +222,12 @@ impl Kavenegar {
         &self,
         verb: Verb,
         module: &str,
-        method: &str,
+        method: &'static str,
         params: Vec<(&'static str, String)>,
     ) -> Result<T> {
-        let (status, body) = self.fetch(verb, module, method, params).await?;
-        let envelope = self.envelope(status, &body)?;
-        self.decode_single(method, envelope.entries, &body)
+        let response = self.fetch(verb, module, method, params).await?;
+        let envelope = response.envelope()?;
+        response.decode_single(method, envelope.entries)
     }
 
     /// Runs a request whose payload is not needed, only its success.
@@ -227,8 +239,8 @@ impl Kavenegar {
         method: &str,
         params: Vec<(&'static str, String)>,
     ) -> Result<()> {
-        let (status, body) = self.fetch(verb, module, method, params).await?;
-        self.envelope(status, &body).map(|_| ())
+        let response = self.fetch(verb, module, method, params).await?;
+        response.envelope().map(|_| ())
     }
 
     /// Runs a paginated request, pairing the records with the `metadata`
@@ -241,17 +253,20 @@ impl Kavenegar {
         method: &str,
         params: Vec<(&'static str, String)>,
     ) -> Result<Page<T>> {
-        let (status, body) = self.fetch(verb, module, method, params).await?;
-        let envelope = self.envelope(status, &body)?;
+        let response = self.fetch(verb, module, method, params).await?;
+        let envelope = response.envelope()?;
 
         let items: Vec<T> = match envelope.entries {
             None => Vec::new(),
-            Some(raw) => self.decode_list(raw, &body)?,
+            Some(raw) => response.decode_list(raw)?,
         };
 
         let meta: PageMeta = match envelope.metadata {
-            Some(raw) => serde_json::from_str(raw.get())
-                .map_err(|source| self.decode_error(source, &body))?,
+            Some(raw) => {
+                serde_json::from_str::<Object<PageMeta>>(raw.get())
+                    .map_err(|source| response.decode_error(source))?
+                    .0
+            }
             // Absent metadata is not an error: it just means one page.
             None => {
                 let counted = i64::try_from(items.len()).unwrap_or(i64::MAX);
@@ -283,20 +298,22 @@ impl Kavenegar {
             .inner
             .http
             .post(&url)
+            .header(reqwest::header::CACHE_CONTROL, "no-store")
             .multipart(form)
             .send()
             .await
-            .map_err(|e| Error::transport(&e, &self.inner.api_key))?;
-        let (status, body) = self.read_response(response).await?;
-        let envelope = self.envelope(status, &body)?;
-        self.decode_single(method, envelope.entries, &body)
+            .map_err(Error::transport)?;
+        let response = self.read_response(response, Diagnostics::Standard).await?;
+        let envelope = response.envelope()?;
+        response.decode_single(method, envelope.entries)
     }
 
     /// Builds the URL for one endpoint.
     fn endpoint(&self, module: &str, method: &str) -> String {
         format!(
-            "{}/{}/{}/{}.json",
-            self.inner.base_url, self.inner.api_key, module, method
+            "{}/{}/{module}/{method}.json",
+            self.inner.base_url,
+            self.api_key()
         )
     }
 
@@ -307,9 +324,16 @@ impl Kavenegar {
         module: &str,
         method: &str,
         params: Vec<(&'static str, String)>,
-    ) -> Result<(reqwest::StatusCode, String)> {
+    ) -> Result<Response<'_>> {
         let url = self.endpoint(module, method);
         let http = &self.inner.http;
+        let mut params = params;
+        let mut budget = MAX_FORM_INPUT_BYTES;
+        for (_, value) in &params {
+            budget = budget
+                .checked_sub(value.len())
+                .ok_or_else(|| Error::invalid("parameters", "combined form input exceeds 8 MiB"))?;
+        }
 
         // POST carries a form body, which is where message text belongs:
         // Persian text and long messages do not survive a query string
@@ -320,11 +344,22 @@ impl Kavenegar {
             Verb::Get => http.get(&url).query(&params),
             Verb::Delete => http.delete(&url).query(&params),
         };
+        // Treat all verification responses as sensitive, even if a provider
+        // changes how it echoes a token (encoding, normalization, partial text).
+        let diagnostics = match module {
+            "verify" => Diagnostics::Verification,
+            _ => Diagnostics::Standard,
+        };
+        for (_, value) in &mut params {
+            value.zeroize();
+        }
+        drop(params);
         let response = request
+            .header(reqwest::header::CACHE_CONTROL, "no-store")
             .send()
             .await
-            .map_err(|e| Error::transport(&e, &self.inner.api_key))?;
-        self.read_response(response).await
+            .map_err(Error::transport)?;
+        self.read_response(response, diagnostics).await
     }
 
     /// Reads a response body, refusing to buffer more than [`MAX_RESPONSE_BYTES`].
@@ -335,7 +370,8 @@ impl Kavenegar {
     async fn read_response(
         &self,
         mut response: reqwest::Response,
-    ) -> Result<(reqwest::StatusCode, String)> {
+        diagnostics: Diagnostics,
+    ) -> Result<Response<'_>> {
         let too_large = || Error::ResponseTooLarge {
             limit: MAX_RESPONSE_BYTES,
         };
@@ -349,48 +385,85 @@ impl Kavenegar {
         // Kavenegar declares the length, so this is usually one allocation.
         let capacity = declared.and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
         let mut buf: Vec<u8> = Vec::with_capacity(capacity);
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| Error::transport(&e, &self.inner.api_key))?
-        {
-            if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
+        while let Some(chunk) = response.chunk().await.map_err(Error::transport)? {
+            if chunk.len() > MAX_RESPONSE_BYTES - buf.len() {
                 return Err(too_large());
             }
             buf.extend_from_slice(&chunk);
         }
 
-        // Valid UTF-8 — every Kavenegar response — is taken without a copy.
-        let body = String::from_utf8(buf)
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-        Ok((status, body))
+        let body = String::from_utf8(buf).map_err(|_| {
+            if status.is_success() {
+                Error::InvalidUtf8
+            } else {
+                Error::UnexpectedStatus {
+                    status: status.as_u16(),
+                    body: String::new(),
+                }
+            }
+        })?;
+        Ok(Response {
+            client: self,
+            status,
+            body: Zeroizing::new(body),
+            diagnostics,
+        })
+    }
+}
+
+/// Never retain a list of credentials for response redaction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Diagnostics {
+    Standard,
+    Verification,
+}
+
+/// Each response carries its own diagnostic policy.
+struct Response<'a> {
+    client: &'a Kavenegar,
+    status: reqwest::StatusCode,
+    body: Zeroizing<String>,
+    diagnostics: Diagnostics,
+}
+
+impl Response<'_> {
+    fn diagnostic_body(&self) -> String {
+        if self.diagnostics == Diagnostics::Standard && self.client.inner.diagnostic_bodies {
+            truncate(redact(&self.body, self.client.api_key()))
+        } else {
+            String::new()
+        }
     }
 
-    /// Parses the `return` envelope and fails on a non-success status.
-    ///
-    /// The payload is borrowed from `body` rather than parsed into an
-    /// intermediate tree, so each response is decoded in a single pass.
-    fn envelope<'b>(&self, status: reqwest::StatusCode, body: &'b str) -> Result<Envelope<'b>> {
-        let envelope: Envelope<'b> = match serde_json::from_str(body) {
+    fn unexpected_status(&self) -> Error {
+        Error::UnexpectedStatus {
+            status: self.status.as_u16(),
+            body: self.diagnostic_body(),
+        }
+    }
+
+    /// Require both HTTP and API success. Preserve real API failures even
+    /// when the server also reports a non-2xx HTTP status.
+    fn envelope(&self) -> Result<Envelope<'_>> {
+        let Object(envelope): Object<Envelope<'_>> = match serde_json::from_str(&self.body) {
             Ok(envelope) => envelope,
-            Err(source) => {
-                // A non-JSON body from an error status is almost always a
-                // proxy or gateway page; report that rather than a serde error.
-                if !status.is_success() {
-                    return Err(Error::UnexpectedStatus {
-                        status: status.as_u16(),
-                        body: self.sanitize(body),
-                    });
-                }
-                return Err(self.decode_error(source, body));
-            }
+            Err(_) if !self.status.is_success() => return Err(self.unexpected_status()),
+            Err(source) => return Err(self.decode_error(source)),
         };
 
-        let api_status = ApiStatus::from(envelope.ret.status);
+        let api_status = ApiStatus::from(envelope.ret.0.status);
         if !api_status.is_success() {
-            // The message is server-supplied text bound for logs.
-            let message = printable(&envelope.ret.message, MAX_API_MESSAGE_CHARS);
+            let message = match self.diagnostics {
+                Diagnostics::Verification => "[REDACTED]",
+                Diagnostics::Standard => redact(
+                    envelope.ret.0.message.as_deref().unwrap_or_default(),
+                    self.client.api_key(),
+                ),
+            };
             return Err(ApiError::new(api_status, message).into());
+        }
+        if !self.status.is_success() {
+            return Err(self.unexpected_status());
         }
         Ok(envelope)
     }
@@ -400,17 +473,19 @@ impl Kavenegar {
     #[cfg(any(
         feature = "sms",
         feature = "verify",
-        feature = "call",
-        feature = "line"
+        feature = "line",
+        feature = "call"
     ))]
-    fn decode_list<T: DeserializeOwned>(&self, raw: &RawValue, body: &str) -> Result<Vec<T>> {
+    fn decode_list<T: DeserializeOwned>(&self, raw: &RawValue) -> Result<Vec<T>> {
         let json = raw.get();
         if is_json_array(json) {
-            serde_json::from_str(json).map_err(|source| self.decode_error(source, body))
+            serde_json::from_str::<crate::de::BoundedList<Object<T>>>(json)
+                .map(|records| records.0.into_iter().map(|record| record.0).collect())
+                .map_err(|source| self.decode_error(source))
         } else {
             serde_json::from_str(json)
                 .map(|one| vec![one])
-                .map_err(|source| self.decode_error(source, body))
+                .map_err(|source| self.decode_error(source))
         }
     }
 
@@ -430,39 +505,40 @@ impl Kavenegar {
         &self,
         method: &str,
         entries: Option<&RawValue>,
-        body: &str,
     ) -> Result<T> {
         let Some(raw) = entries else {
             return Err(Error::MissingEntries {
                 method: method.to_owned(),
-                body: self.sanitize(body),
+                body: self.diagnostic_body(),
             });
         };
         let json = raw.get();
         if is_json_array(json) {
-            let mut items: Vec<T> =
-                serde_json::from_str(json).map_err(|source| self.decode_error(source, body))?;
-            if items.len() == 1
-                && let Some(one) = items.pop()
-            {
-                return Ok(one);
-            }
+            // A fixed-size array rejects additional records without allocating
+            // an unbounded Vec or falling back to tuple deserialization.
+            let [Object(item)]: [Object<T>; 1] =
+                serde_json::from_str(json).map_err(|source| self.decode_error(source))?;
+            return Ok(item);
         }
-        serde_json::from_str(json).map_err(|source| self.decode_error(source, body))
+        serde_json::from_str(json).map_err(|source| self.decode_error(source))
     }
 
-    /// Builds a decode error, cleaning the body only now that it is needed.
-    fn decode_error(&self, source: serde_json::Error, body: &str) -> Error {
+    fn decode_error(&self, source: serde_json::Error) -> Error {
+        // serde's type errors can embed the rejected value, including in
+        // source() chains. Keep the line and column for diagnostics.
+        let source = if source.is_data() {
+            serde::de::Error::custom(format_args!(
+                "invalid response value at line {} column {}",
+                source.line(),
+                source.column()
+            ))
+        } else {
+            source
+        };
         Error::Decode {
             source,
-            body: self.sanitize(body),
+            body: self.diagnostic_body(),
         }
-    }
-
-    /// Trims a body for an error and strips the API key, in case the server
-    /// ever echoes it back.
-    fn sanitize(&self, body: &str) -> String {
-        redact(&truncate(body), &self.inner.api_key)
     }
 }
 
@@ -471,7 +547,7 @@ impl std::fmt::Debug for Kavenegar {
     /// leaks the credential.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Kavenegar")
-            .field("base_url", &self.inner.base_url)
+            .field("custom_base_url", &(self.base_url() != DEFAULT_BASE_URL))
             .field("api_key", &"<redacted>")
             .finish()
     }
@@ -521,9 +597,6 @@ fn is_json_array(json: &str) -> bool {
     json.trim_start().starts_with('[')
 }
 
-/// The longest server-supplied error message kept, in characters.
-const MAX_API_MESSAGE_CHARS: usize = 512;
-
 /// The response envelope every Kavenegar endpoint wraps its payload in.
 ///
 /// `entries` and `metadata` stay as unparsed slices of the body until the
@@ -531,7 +604,7 @@ const MAX_API_MESSAGE_CHARS: usize = 512;
 #[derive(Deserialize)]
 struct Envelope<'a> {
     #[serde(rename = "return")]
-    ret: ReturnBlock,
+    ret: Object<ReturnBlock>,
     #[serde(default, borrow)]
     #[cfg_attr(
         not(any(
@@ -556,10 +629,16 @@ struct Envelope<'a> {
 
 #[derive(Deserialize)]
 struct ReturnBlock {
-    #[serde(default)]
+    #[serde(deserialize_with = "return_status")]
     status: i32,
     #[serde(default)]
-    message: String,
+    message: Option<String>,
+}
+
+fn return_status<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<i32, D::Error> {
+    crate::de::optional_i64(d)?
+        .and_then(|code| i32::try_from(code).ok())
+        .ok_or_else(|| serde::de::Error::custom("expected an API status code"))
 }
 
 /// Caps a body kept for diagnostics, so an unexpected megabyte of HTML does
@@ -579,17 +658,18 @@ fn truncate(body: &str) -> String {
 /// Builds a [`Kavenegar`] client with non-default settings.
 #[must_use = "a builder does nothing until `build` is called"]
 pub struct ClientBuilder {
-    api_key: String,
+    api_key: Zeroizing<String>,
     base_url: String,
     timeout: Option<Duration>,
     http: Option<reqwest::Client>,
+    diagnostic_bodies: bool,
 }
 
 impl std::fmt::Debug for ClientBuilder {
     /// Redacts the API key, matching [`Kavenegar`]'s own `Debug`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientBuilder")
-            .field("base_url", &self.base_url)
+            .field("custom_base_url", &(self.base_url != DEFAULT_BASE_URL))
             .field("timeout", &self.timeout)
             .field("custom_http_client", &self.http.is_some())
             .field("api_key", &"<redacted>")
@@ -621,6 +701,16 @@ impl ClientBuilder {
         self
     }
 
+    /// Enables bounded response excerpts on errors. Off by default.
+    ///
+    /// Excerpts can contain personal data, including message contents.
+    /// Keep them out of logs and public reports. Verification and customer
+    /// administration requests always omit excerpts.
+    pub fn diagnostic_bodies(mut self, enabled: bool) -> Self {
+        self.diagnostic_bodies = enabled;
+        self
+    }
+
     /// Supplies a pre-configured [`reqwest::Client`], so the connection pool,
     /// proxy and TLS settings can be shared with the rest of your application.
     ///
@@ -630,7 +720,8 @@ impl ClientBuilder {
     /// own client do not apply to it. In particular, `reqwest` follows
     /// redirects by default, and a redirect hands the request path — which
     /// contains the API key — to whatever host it names. Build yours with
-    /// `.redirect(reqwest::redirect::Policy::none())`.
+    /// `.redirect(reqwest::redirect::Policy::none())` and
+    /// `.retry(reqwest::retry::never())`.
     pub fn http_client(mut self, http: reqwest::Client) -> Self {
         self.http = Some(http);
         self
@@ -646,29 +737,50 @@ impl ClientBuilder {
     /// Returns [`Error::InvalidParameter`] if the API key is empty or holds a
     /// character that would change the request URL — inner whitespace, `/`,
     /// `?`, `#` or `%` — or if the base URL is not HTTPS. Returns
+    /// [`Error::MissingTlsBackend`] for built-in HTTPS without TLS support, or
     /// [`Error::Http`] if the TLS backend fails to initialise.
     pub fn build(self) -> Result<Kavenegar> {
-        let api_key = self.api_key.trim().to_owned();
-        crate::check::api_key(&api_key)?;
+        let api_key = Zeroizing::new(self.api_key.trim().to_owned());
+        crate::check::api_key("api_key", &api_key)?;
 
-        let base_url = self.base_url.trim_end_matches('/').to_owned();
-        check_base_url(&base_url)?;
+        let base_url = check_base_url(&self.base_url)?;
+        let https = base_url.scheme() == "https";
+        if https
+            && self.http.is_none()
+            && !cfg!(any(feature = "rustls-tls", feature = "native-tls"))
+        {
+            return Err(Error::MissingTlsBackend);
+        }
+        let base_url = base_url.as_str().trim_end_matches('/').to_owned();
 
         let http = match self.http {
             Some(http) => http,
             None => {
                 let mut builder = reqwest::Client::builder()
-                    .user_agent(concat!("kavenegar-rs/", env!("CARGO_PKG_VERSION")))
+                    .user_agent("kavenegar-rs")
+                    .referer(false)
+                    // Cargo features can enable decompression indirectly. Keep the
+                    // byte ceiling independent of the application's feature set.
+                    .no_gzip()
+                    .no_brotli()
+                    .no_deflate()
+                    .no_zstd()
                     // The API key travels in the URL path, so a redirect would
                     // hand it to whatever host the `Location` header names.
                     .redirect(reqwest::redirect::Policy::none())
+                    // Sending messages and transferring credit have side effects.
+                    .retry(reqwest::retry::never())
                     // Bound the handshake separately: without this, an
                     // unreachable host holds the request for the full timeout.
                     .connect_timeout(Duration::from_secs(10))
                     // Defence in depth behind `check_base_url`: once the root
                     // is HTTPS, no request from this client can go out in
                     // clear text.
-                    .https_only(base_url.starts_with("https://"));
+                    .https_only(https);
+                // Even a loopback request can leave the machine via HTTP_PROXY.
+                if !https {
+                    builder = builder.no_proxy();
+                }
                 // rustls already refuses anything older, but a platform TLS
                 // stack may still offer TLS 1.0 and 1.1.
                 #[cfg(any(feature = "rustls-tls", feature = "native-tls"))]
@@ -678,9 +790,7 @@ impl ClientBuilder {
                 if let Some(timeout) = self.timeout {
                     builder = builder.timeout(timeout);
                 }
-                builder
-                    .build()
-                    .map_err(|e| Error::transport(&e, &api_key))?
+                builder.build().map_err(Error::transport)?
             }
         };
 
@@ -689,6 +799,7 @@ impl ClientBuilder {
                 api_key,
                 base_url,
                 http,
+                diagnostic_bodies: self.diagnostic_bodies,
             }),
         })
     }
@@ -698,10 +809,32 @@ impl ClientBuilder {
 ///
 /// Plain HTTP is allowed only for loopback, so the stub servers used in tests
 /// keep working while a real deployment cannot silently downgrade.
-fn check_base_url(base_url: &str) -> Result<()> {
-    let url = reqwest::Url::parse(base_url)
+fn check_base_url(base_url: &str) -> Result<url::Url> {
+    if base_url.contains(['\\', ' ']) || base_url.contains(char::is_control) {
+        return Err(Error::invalid(
+            "base_url",
+            "must not contain spaces, controls or backslashes",
+        ));
+    }
+    let Some((scheme, rest)) = base_url.split_once("://") else {
+        return Err(Error::invalid("base_url", "expected an absolute HTTPS URL"));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if !(scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+        || authority.is_empty()
+        || authority.contains(['@', '%'])
+    {
+        return Err(Error::invalid(
+            "base_url",
+            "expected an unambiguous HTTP(S) origin",
+        ));
+    }
+    let url = url::Url::parse(base_url)
         .map_err(|e| Error::invalid("base_url", format!("not a valid URL: {e}")))?;
 
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::invalid("base_url", "must not contain credentials"));
+    }
     // Endpoint paths are appended to the base URL as text, so a query or
     // fragment would swallow them.
     if url.query().is_some() || url.fragment().is_some() {
@@ -711,33 +844,59 @@ fn check_base_url(base_url: &str) -> Result<()> {
         ));
     }
 
-    let loopback = url.host_str().is_some_and(|host| {
-        // `host_str` keeps the brackets around an IPv6 literal.
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        host.eq_ignore_ascii_case("localhost")
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
+    let loopback = match url.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
 
     match url.scheme() {
-        "https" => Ok(()),
-        "http" if loopback => Ok(()),
+        "https" => Ok(url),
+        "http" if loopback => Ok(url),
         "http" => Err(Error::invalid(
             "base_url",
             "refusing plain HTTP to a non-loopback host: the API key travels \
              in the URL path and would be sent in clear text",
         )),
-        other => Err(Error::invalid(
-            "base_url",
-            format!("unsupported scheme `{other}`; expected https"),
-        )),
+        _ => Err(Error::invalid("base_url", "expected an HTTPS URL")),
     }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "sms",
+        feature = "verify",
+        feature = "call",
+        feature = "account"
+    )
+))]
+pub(crate) fn local_test_client() -> Kavenegar {
+    Kavenegar::builder("test-key")
+        .base_url("http://127.0.0.1")
+        .build()
+        .unwrap()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(any(feature = "rustls-tls", feature = "native-tls")))]
+    #[test]
+    fn https_without_a_backend_has_a_configuration_error() {
+        let error = Kavenegar::builder("key").build().unwrap_err();
+        assert!(matches!(error, Error::MissingTlsBackend));
+        assert!(!error.is_retryable());
+        assert!(error.to_string().contains("rustls-tls"));
+        assert!(
+            Kavenegar::builder("key")
+                .base_url("http://localhost")
+                .build()
+                .is_ok()
+        );
+    }
 
     #[test]
     fn empty_api_key_is_rejected() {
@@ -753,12 +912,10 @@ mod tests {
 
     #[test]
     fn surrounding_whitespace_on_the_key_is_trimmed() {
-        let client = Kavenegar::builder(
-            "  abc123
-",
-        )
-        .build()
-        .unwrap();
+        let client = Kavenegar::builder("  abc123\n")
+            .base_url("http://127.0.0.1")
+            .build()
+            .unwrap();
         assert_eq!(client.api_key(), "abc123");
         assert!(Kavenegar::builder("abc 123").build().is_err());
     }
@@ -784,7 +941,10 @@ mod tests {
 
     #[test]
     fn debug_never_prints_the_api_key() {
-        let client = Kavenegar::new("super-secret-key");
+        let client = Kavenegar::builder("super-secret-key")
+            .base_url("http://127.0.0.1")
+            .build()
+            .unwrap();
         let rendered = format!("{client:?}");
         assert!(!rendered.contains("super-secret-key"));
         assert!(rendered.contains("redacted"));
