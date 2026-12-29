@@ -46,7 +46,7 @@ tokio = { version = "1.54.1", features = [
 [features]
 default = ["rustls-tls", "full"]
 
-# All standard messaging services.
+# All standard messaging services. Master account administration is opt-in.
 full = ["sms", "verify", "call", "account", "line", "media", "utils"]
 
 # Sending messages, and querying their status and history.
@@ -57,6 +57,8 @@ verify = []
 call = []
 # Credit, expiry and account settings.
 account = []
+# High-volume master accounts only. Includes credit transfers and key rotation.
+customers = []
 # The per-line blocked-recipient list.
 line = []
 # Media files for messenger lines. Pulls in multipart upload support.

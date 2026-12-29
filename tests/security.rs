@@ -426,6 +426,65 @@ async fn tiny_objects_cannot_expand_into_unbounded_response_lists() {
     ));
 }
 
+#[cfg(feature = "customers")]
+#[tokio::test]
+async fn customer_secrets_never_appear_in_diagnostics_even_on_parameterless_requests() {
+    for (status, body) in [
+        ("502 Bad Gateway", "private-replacement"),
+        (
+            "200 OK",
+            r#"{"return":{"status":200},"entries":{"apikey":"private-replacement","remaincredit":null}}"#,
+        ),
+        (
+            "200 OK",
+            r#"{"return":{"status":503,"message":"private-replacement"}}"#,
+        ),
+    ] {
+        let (base, _) = raw_server(http_response(status, body)).await;
+        let c = Kavenegar::builder(KEY)
+            .base_url(base)
+            .diagnostic_bodies(true)
+            .build()
+            .unwrap();
+        for err in [
+            c.customers().list().await.unwrap_err(),
+            c.customers()
+                .renew_key(kavenegar::CustomerId::LocalId("local"))
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(!render_every_way(&err).contains("private-replacement"));
+            match err {
+                Error::Api(api) => {
+                    assert_eq!(api.status(), kavenegar::ApiStatus::DuplicateLocalId);
+                    assert!(api.message().is_empty());
+                    assert!(!api.status().is_retryable());
+                }
+                Error::Decode { body, .. } | Error::UnexpectedStatus { body, .. } => {
+                    assert!(body.is_empty())
+                }
+                Error::IncompleteCustomer { method, key } => {
+                    assert_eq!(method, "renewkey");
+                    assert_eq!(key.api_key(), "private-replacement");
+                    assert!(!format!("{key:?}").contains("private-replacement"));
+                }
+                Error::IncompleteCustomerList {
+                    customers,
+                    invalid_indices,
+                    recovered_keys,
+                } => {
+                    assert_eq!(recovered_keys.len(), 1);
+                    assert_eq!(recovered_keys[0].1.api_key(), "private-replacement");
+                    assert!(!format!("{recovered_keys:?}").contains("private-replacement"));
+                    assert!(customers.is_empty());
+                    assert_eq!(invalid_indices, [0]);
+                }
+                other => panic!("unexpected error {other}"),
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn request_limit_is_atomic_across_clones_and_counts_recipients() {
     use std::time::Duration;

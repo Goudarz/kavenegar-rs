@@ -40,6 +40,7 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for Object<T> {
     feature = "sms",
     feature = "verify",
     feature = "call",
+    feature = "customers",
     feature = "line",
     feature = "media"
 ))]
@@ -49,6 +50,7 @@ pub(crate) struct BoundedList<T>(pub Vec<T>);
     feature = "sms",
     feature = "verify",
     feature = "call",
+    feature = "customers",
     feature = "line",
     feature = "media"
 ))]
@@ -81,7 +83,12 @@ impl<'de, T: serde::Deserialize<'de>> serde::Deserialize<'de> for BoundedList<T>
 
 /// Require a real integer (possibly quoted) for balances and identifiers.
 /// A missing balance must never be reported as zero.
-#[cfg(any(feature = "account", feature = "verify", feature = "utils"))]
+#[cfg(any(
+    feature = "account",
+    feature = "customers",
+    feature = "verify",
+    feature = "utils"
+))]
 pub(crate) fn required_i64<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
     optional_i64(d)?.ok_or_else(|| de::Error::custom("expected an integer"))
 }
@@ -144,6 +151,7 @@ pub(crate) fn optional_i64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64
     feature = "verify",
     feature = "call",
     feature = "account",
+    feature = "customers",
     feature = "line",
     feature = "media",
     feature = "utils"
@@ -158,6 +166,7 @@ pub(crate) fn lenient_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, 
     feature = "verify",
     feature = "call",
     feature = "account",
+    feature = "customers",
     feature = "line",
     feature = "media",
     feature = "utils"

@@ -78,7 +78,7 @@
 //!
 //! # Cargo features
 //!
-//! To compile only what you call, opt out of the
+//! Customer administration is opt-in. To compile only what you call, opt out of the
 //! defaults and name the services you want — remembering to keep a TLS backend:
 //!
 //! ```toml
@@ -87,11 +87,12 @@
 //!
 //! | Feature | Default | What it enables |
 //! | --- | --- | --- |
-//! | `full` | yes | All standard services. |
+//! | `full` | yes | All standard services. Excludes `customers`. |
 //! | `sms` | yes | `Kavenegar::sms` — sending, status, history, inbox. |
 //! | `verify` | yes | `Kavenegar::verify` — one-time passwords and templates. |
 //! | `call` | yes | `Kavenegar::call` — text-to-speech voice calls. |
 //! | `account` | yes | `Kavenegar::account` — credit, expiry, settings. |
+//! | `customers` | no | `Kavenegar::customers` — [master account administration](https://kavenegar.com/customers.html). |
 //! | `line` | yes | `Kavenegar::line` — the blocked-recipient list. |
 //! | `media` | yes | `Kavenegar::media` — file upload. Adds `multipart`. |
 //! | `utils` | yes | `Kavenegar::utils` — server time. |
@@ -112,6 +113,7 @@
 // field-level debugging only for types whose fields are safe to log.
 #[cfg(any(
     feature = "account",
+    feature = "customers",
     feature = "line",
     feature = "media",
     feature = "sms",
@@ -139,6 +141,8 @@ pub mod page;
 pub mod account;
 #[cfg(feature = "call")]
 pub mod call;
+#[cfg(feature = "customers")]
+pub mod customers;
 #[cfg(feature = "line")]
 pub mod line;
 #[cfg(feature = "media")]
@@ -168,6 +172,13 @@ pub use crate::account::{AccountConfig, AccountInfo, AccountService, Toggle};
 #[cfg(feature = "call")]
 #[doc(inline)]
 pub use crate::call::CallService;
+
+#[cfg(feature = "customers")]
+#[doc(inline)]
+pub use crate::customers::{
+    Customer, CustomerId, CustomerService, CustomerStatus, CustomerUpdate, NewCustomer,
+    RecoveredCustomerKey,
+};
 
 #[cfg(feature = "line")]
 #[doc(inline)]

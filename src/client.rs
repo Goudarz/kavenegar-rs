@@ -6,6 +6,7 @@
         feature = "verify",
         feature = "call",
         feature = "account",
+        feature = "customers",
         feature = "line",
         feature = "media",
         feature = "utils"
@@ -24,6 +25,7 @@ use serde_json::value::RawValue;
     feature = "sms",
     feature = "verify",
     feature = "account",
+    feature = "customers",
     feature = "line",
     feature = "media",
     feature = "utils"
@@ -39,6 +41,8 @@ use crate::page::{Page, PageMeta};
 use crate::account::AccountService;
 #[cfg(feature = "call")]
 use crate::call::CallService;
+#[cfg(feature = "customers")]
+use crate::customers::CustomerService;
 #[cfg(feature = "line")]
 use crate::line::LineService;
 #[cfg(feature = "media")]
@@ -211,6 +215,13 @@ impl Kavenegar {
         AccountService::new(self)
     }
 
+    /// Customer administration for an eligible master account.
+    #[cfg(feature = "customers")]
+    #[must_use]
+    pub fn customers(&self) -> CustomerService<'_> {
+        CustomerService::new(self)
+    }
+
     /// The blocked-recipient list.
     #[cfg(feature = "line")]
     #[must_use]
@@ -259,7 +270,12 @@ impl Kavenegar {
 
     /// Borrow each record from the bounded response. This lets operations
     /// with side effects recover valid data if another entry is malformed.
-    #[cfg(any(feature = "sms", feature = "call", feature = "verify",))]
+    #[cfg(any(
+        feature = "sms",
+        feature = "call",
+        feature = "verify",
+        feature = "customers"
+    ))]
     pub(crate) async fn call_batch<T>(
         &self,
         module: &str,
@@ -335,6 +351,7 @@ impl Kavenegar {
         feature = "sms",
         feature = "verify",
         feature = "account",
+        feature = "customers",
         feature = "line",
         feature = "media",
         feature = "utils"
@@ -348,7 +365,18 @@ impl Kavenegar {
     ) -> Result<T> {
         let response = self.fetch(verb, module, method, params).await?;
         let envelope = response.envelope()?;
-        response.decode_single(method, envelope.entries)
+        let result = response.decode_single(method, envelope.entries);
+        // Only a successful HTTP and API response can yield a recoverable key.
+        // Reuse the same single-record checks to reject ambiguous arrays.
+        #[cfg(feature = "customers")]
+        if module == "client"
+            && matches!(result, Err(Error::Decode { .. }))
+            && let Ok(key) = response
+                .decode_single::<crate::customers::RecoveredCustomerKey>(method, envelope.entries)
+        {
+            return Err(Error::IncompleteCustomer { method, key });
+        }
+        result
     }
 
     /// Runs a request whose payload is not needed, only its success.
@@ -468,6 +496,7 @@ impl Kavenegar {
         // Treat all verification responses as sensitive, even if a provider
         // changes how it echoes a token (encoding, normalization, partial text).
         let diagnostics = match module {
+            "client" => Diagnostics::Customer,
             "verify" => Diagnostics::Verification,
             _ => Diagnostics::Standard,
         };
@@ -537,6 +566,7 @@ impl Kavenegar {
 enum Diagnostics {
     Standard,
     Verification,
+    Customer,
 }
 
 /// Each response carries its own diagnostic policy.
@@ -575,6 +605,7 @@ impl Response<'_> {
         let api_status = ApiStatus::from(envelope.ret.0.status);
         if !api_status.is_success() {
             let message = match self.diagnostics {
+                Diagnostics::Customer => "",
                 Diagnostics::Verification => "[REDACTED]",
                 Diagnostics::Standard => redact(
                     envelope.ret.0.message.as_deref().unwrap_or_default(),
@@ -613,6 +644,7 @@ impl Response<'_> {
         feature = "sms",
         feature = "verify",
         feature = "account",
+        feature = "customers",
         feature = "line",
         feature = "media",
         feature = "utils"
@@ -688,6 +720,7 @@ pub(crate) enum Verb {
             feature = "verify",
             feature = "call",
             feature = "account",
+            feature = "customers",
             feature = "line",
             feature = "utils"
         )),
@@ -705,6 +738,7 @@ pub(crate) enum Verb {
     feature = "verify",
     feature = "call",
     feature = "account",
+    feature = "customers",
     feature = "line",
     feature = "media",
     feature = "utils"
@@ -728,6 +762,7 @@ struct Envelope<'a> {
             feature = "verify",
             feature = "call",
             feature = "account",
+            feature = "customers",
             feature = "line",
             feature = "media",
             feature = "utils"

@@ -25,6 +25,7 @@ const MAX_NUMBER_DIGITS: usize = 20;
         feature = "sms",
         feature = "verify",
         feature = "account",
+        feature = "customers",
         feature = "call",
         feature = "line"
     )),

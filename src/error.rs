@@ -73,6 +73,29 @@ pub enum Error {
         results: Vec<crate::line::BlockedResult>,
     },
 
+    /// The API reported success and returned a valid customer key, but the
+    /// full account could not be decoded. Secure the key before reconciling.
+    #[cfg(feature = "customers")]
+    #[error("incomplete customer response from {method}")]
+    IncompleteCustomer {
+        /// Customer operation that returned the partial record.
+        method: &'static str,
+        /// Sensitive key. Access only through its explicit accessor.
+        key: crate::customers::RecoveredCustomerKey,
+    },
+
+    /// Some accounts could not be decoded. Never treat a partial list as a complete inventory.
+    #[cfg(feature = "customers")]
+    #[error("incomplete customer list")]
+    IncompleteCustomerList {
+        /// Valid accounts, in response order. Contains sensitive child keys.
+        customers: Vec<crate::customers::Customer>,
+        /// Zero-based positions of rejected records in the original response.
+        invalid_indices: Vec<usize>,
+        /// Valid child keys from rejected rows, paired with their original zero-based indices.
+        recovered_keys: Vec<(usize, crate::customers::RecoveredCustomerKey)>,
+    },
+
     /// Upload succeeded according to the provider, but no usable media GUID
     /// was returned. Check the media list before uploading the file again.
     #[cfg(feature = "media")]

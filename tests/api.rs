@@ -1121,6 +1121,331 @@ async fn a_missing_balance_is_not_zero() {
     );
 }
 
+#[cfg(feature = "customers")]
+mod customers {
+    use super::*;
+    use kavenegar::{CustomerId, CustomerStatus, CustomerUpdate, NewCustomer};
+
+    #[tokio::test]
+    async fn midnight_no_expiry_preserves_an_otherwise_complete_customer() {
+        let stub = Stub::start(
+            "200 OK",
+            r#"{"return":{"status":200},"entries":[
+            {"apiKey":"test-rotated","expiredate":"9999/12/31 00:00:00","remaincredit":"1000"}]}"#,
+        )
+        .await;
+        let customer = stub
+            .client()
+            .customers()
+            .renew_key(CustomerId::LocalId("0012"))
+            .await
+            .unwrap();
+        assert_eq!(customer.expire_date, 0);
+        assert_eq!(customer.remaining_credit, 1000);
+        assert_eq!(customer.api_key(), "test-rotated");
+        assert_eq!(stub.requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn customer_keys_survive_unreadable_dates_and_unknown_balances() {
+        for body in [
+            r#"{"return":{"status":200},"entries":{"lastlogindate":"2026/12/29 09:00:00","remaincredit":10,"apikey":"child-recovery"}}"#,
+            r#"{"return":{"status":200},"entries":[{"apiKey":"child-recovery","remaincredit":null}]}"#,
+            r#"{"return":{"status":200},"entries":{"expiredate":"unknown","apikey":"child-recovery","remaincredit":20}}"#,
+        ] {
+            let stub = Stub::start("200 OK", body).await;
+            let c = stub.client();
+            let customers = c.customers();
+            let new = NewCustomer::new(
+                "test",
+                "pass-private",
+                "test",
+                CustomerStatus::ApiOnly,
+                1000,
+            );
+            for (method, err) in [
+                ("add", customers.add(new).await.unwrap_err()),
+                (
+                    "renewkey",
+                    customers
+                        .renew_key(CustomerId::LocalId("0012"))
+                        .await
+                        .unwrap_err(),
+                ),
+                (
+                    "fetchbylocalid",
+                    customers.fetch_by_local_id("0012").await.unwrap_err(),
+                ),
+                ("fetch", customers.fetch("old-test-key").await.unwrap_err()),
+            ] {
+                assert!(!err.is_retryable());
+                assert!(!format!("{err:?} {err}").contains("child-recovery"));
+                let Error::IncompleteCustomer {
+                    method: returned,
+                    key,
+                } = err
+                else {
+                    panic!("expected recoverable key")
+                };
+                assert_eq!(returned, method);
+                assert_eq!(key.api_key(), "child-recovery");
+                assert!(!format!("{key:?}").contains("child-recovery"));
+            }
+            let err = customers.list().await.unwrap_err();
+            let Error::IncompleteCustomerList {
+                customers,
+                invalid_indices,
+                recovered_keys,
+            } = err
+            else {
+                panic!("expected partial list")
+            };
+            assert!(customers.is_empty());
+            assert_eq!(invalid_indices, [0]);
+            assert_eq!(recovered_keys.len(), 1);
+            assert_eq!(recovered_keys[0].0, 0);
+            assert_eq!(recovered_keys[0].1.api_key(), "child-recovery");
+            assert_eq!(stub.requests.lock().unwrap().len(), 5);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ambiguous_or_rejected_customer_response_never_releases_a_key() {
+        for (status, body) in [
+            (
+                "500 Internal Server Error",
+                r#"{"return":{"status":200},"entries":{"apikey":"test-private"}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"return":{"status":403},"entries":{"apikey":"test-private"}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"return":{"status":200},"entries":{"apikey":"test-private","apiKey":"ambiguous"}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"return":{"status":200},"entries":{"apikey":"test-private/invalid"}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"return":{"status":200},"entries":{"nested":{"apikey":"test-private"}}}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"return":{"status":200},"entries":[{"apikey":"test-private"},{"apikey":"different"}]}"#,
+            ),
+            (
+                "200 OK",
+                r#"{"return":{"status":200},"entries":[["test-private"]]}"#,
+            ),
+        ] {
+            let stub = Stub::start(status, body).await;
+            let err = stub
+                .client()
+                .customers()
+                .renew_key(CustomerId::LocalId("0012"))
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                Error::Decode { .. } | Error::Api(_) | Error::UnexpectedStatus { .. }
+            ));
+            assert!(!format!("{err:?} {err}").contains("test-private"));
+        }
+    }
+
+    const ACCOUNT: &str = r#"{"return":{"status":200},"entries":{
+        "apikey":"child-fake","fullname":"نمونه","username":"user-private","localid":"0012",
+        "remaincredit":"50000","smsfarsicost":150,"smsenglishcost":"360","calllocalcost":"37",
+        "mininumallowedcredit":1000,"expiredate":0,"assignedlines":"1000,2000",
+        "status":"Approved","pwdhashed":"unused-hash","mobile":"09120000000"
+    }}"#;
+
+    #[tokio::test]
+    async fn master_can_read_one_or_many_without_exposing_credentials_in_urls_or_debug() {
+        let stub = Stub::start("200 OK", ACCOUNT).await;
+        let c = stub.client();
+        let customer = c.customers().fetch("child-fake").await.unwrap();
+        stub.assert_post("client/fetch", &[("apikey", "child-fake")]);
+        assert_eq!(customer.api_key(), "child-fake");
+        assert_eq!(customer.minimum_allowed_credit, 1000);
+        assert_eq!(customer.remaining_credit, 50000);
+        assert_eq!(customer.status, "Approved");
+        assert_eq!(customer.sms_farsi_cost.as_deref(), Some("150"));
+        assert_eq!(customer.local_id.as_deref(), Some("0012"));
+        let debug = format!("{customer:?}");
+        for private in [
+            "child-fake",
+            "unused-hash",
+            "user-private",
+            "09120000000",
+            "نمونه",
+        ] {
+            assert!(!debug.contains(private));
+        }
+        c.customers().fetch_by_local_id("0012").await.unwrap();
+        stub.assert_post("client/fetchbylocalid", &[("localid", "0012")]);
+
+        let stub = Stub::start(
+            "200 OK",
+            r#"{"return":{"status":200},"entries":[
+            {"apikey":"a","remaincredit":0,"status":"Approved"},
+            {"apikey":"b","remaincredit":12,"status":"Removed","localid":123}]}"#,
+        )
+        .await;
+        let entries = stub.client().customers().list().await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].local_id.as_deref(), Some("123"));
+        stub.assert_post("client/list", &[]);
+    }
+
+    #[tokio::test]
+    async fn customer_forms_distinguish_omitted_values_and_false_permissions() {
+        let stub = Stub::start("200 OK", ACCOUNT).await;
+        let c = stub.client();
+        let customers = c.customers();
+        let mut new = NewCustomer::new(
+            "user-private",
+            "pass+&word",
+            "نام",
+            CustomerStatus::ApiOnly,
+            1000,
+        );
+        new.local_id = Some("0012");
+        new.credit = Some(50000);
+        new.mobile = Some("09120000000");
+        new.plan_id = Some(12);
+        new.lines = Some(&["1000", "2000"]);
+        new.can_use_parent_lines = Some(false);
+        new.expire_date = Some(2_000_000_000);
+        assert!(!format!("{new:?}").contains("pass+&word"));
+        customers.add(new).await.unwrap();
+        stub.assert_post(
+            "client/add",
+            &[
+                ("username", "user-private"),
+                ("password", "pass+&word"),
+                ("fullname", "نام"),
+                ("status", "2"),
+                ("mininumallowedcredit", "1000"),
+                ("localid", "0012"),
+                ("credit", "50000"),
+                ("mobile", "09120000000"),
+                ("planid", "12"),
+                ("lines", "1000,2000"),
+                ("canuseparentlines", "false"),
+                ("expiredate", "2000000000"),
+            ],
+        );
+        let changes = CustomerUpdate {
+            password: Some("private-replacement"),
+            enable_link: Some(false),
+            can_charge: Some(true),
+            ..Default::default()
+        };
+        assert!(!format!("{changes:?}").contains("private-replacement"));
+        customers.update("child-fake", changes).await.unwrap();
+        stub.assert_post(
+            "client/update",
+            &[
+                ("apikey", "child-fake"),
+                ("password", "private-replacement"),
+                ("enablelink", "false"),
+                ("cancharge", "true"),
+            ],
+        );
+        customers
+            .set_status("child-fake", CustomerStatus::Disabled)
+            .await
+            .unwrap();
+        stub.assert_post(
+            "client/setstatus",
+            &[("apikey", "child-fake"), ("status", "0")],
+        );
+    }
+
+    #[tokio::test]
+    async fn credit_and_key_changes_send_one_request_each() {
+        let stub = Stub::start("200 OK", ACCOUNT).await;
+        let c = stub.client();
+        let customers = c.customers();
+        customers
+            .charge_credit("child-fake", -1000, Some("نمونه"), Some(true))
+            .await
+            .unwrap();
+        stub.assert_post(
+            "client/chargecredit",
+            &[
+                ("apikey", "child-fake"),
+                ("credit", "-1000"),
+                ("desc", "نمونه"),
+                ("vat", "1"),
+            ],
+        );
+        customers
+            .charge_credit("child-fake", 1000, None, Some(false))
+            .await
+            .unwrap();
+        stub.assert_post(
+            "client/chargecredit",
+            &[("apikey", "child-fake"), ("credit", "1000"), ("vat", "0")],
+        );
+        let id = CustomerId::ApiKey("child-old");
+        assert!(!format!("{id:?}").contains("child-old"));
+        let updated = customers.renew_key(id).await.unwrap();
+        assert_eq!(updated.api_key(), "child-fake");
+        stub.assert_post("client/renewkey", &[("apikey", "child-old")]);
+        customers
+            .renew_key(CustomerId::LocalId("0012"))
+            .await
+            .unwrap();
+        stub.assert_post("client/renewkey", &[("localid", "0012")]);
+        assert_eq!(stub.requests.lock().unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn invalid_customer_operations_stop_locally() {
+        let stub = Stub::start("200 OK", ACCOUNT).await;
+        let c = stub.client();
+        let customers = c.customers();
+        let new = || NewCustomer::new("user", "password", "Name", CustomerStatus::Enabled, 0);
+        let mut invalid_lines = new();
+        invalid_lines.lines = Some(&["1000,2000"]);
+        let mut invalid_credit = new();
+        invalid_credit.credit = Some(-100);
+        for error in [
+            customers.add(invalid_lines).await.unwrap_err(),
+            customers.add(invalid_credit).await.unwrap_err(),
+            customers
+                .update("child", CustomerUpdate::default())
+                .await
+                .unwrap_err(),
+            customers.fetch(" ").await.unwrap_err(),
+            customers
+                .renew_key(CustomerId::LocalId(""))
+                .await
+                .unwrap_err(),
+            customers
+                .charge_credit("child", 999, None, None)
+                .await
+                .unwrap_err(),
+            customers
+                .charge_credit("child", -999, None, None)
+                .await
+                .unwrap_err(),
+            customers
+                .charge_credit("child", 0, None, None)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::InvalidParameter { .. }));
+        }
+        assert!(stub.requests.lock().unwrap().is_empty());
+    }
+}
+
 #[tokio::test]
 async fn each_paid_recipient_requires_a_receipt() {
     let stub = Stub::start(
@@ -1732,4 +2057,66 @@ async fn voice_limit_counts_characters_and_refuses_oversized_text_locally() {
             .message_id,
         7
     );
+}
+
+#[cfg(feature = "customers")]
+#[tokio::test]
+async fn customer_creation_preserves_the_child_key_with_unlimited_expiry() {
+    use kavenegar::{CustomerStatus, NewCustomer};
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":{
+        "apikey":"test-child","remaincredit":"1000","expiredate":"9999/12/31"}}"#,
+    )
+    .await;
+    let mut new = NewCustomer::new(
+        "test",
+        "test-password",
+        "test",
+        CustomerStatus::ApiOnly,
+        1000,
+    );
+    new.credit = Some(1000);
+    let account = stub.client().customers().add(new).await.unwrap();
+    assert_eq!(account.expire_date, 0);
+    assert_eq!(account.remaining_credit, 1000);
+    assert_eq!(account.api_key(), "test-child");
+    assert_eq!(stub.requests.lock().unwrap().len(), 1);
+}
+
+#[cfg(feature = "customers")]
+#[tokio::test]
+async fn customer_list_keeps_valid_records_and_marks_each_invalid_position() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[
+        {"apikey":"valid-key","remaincredit":"0","expiredate":"9999/12/31"},
+        {"apikey":"missing-balance"},
+        {"remaincredit":100},
+        {"apikey":"bad-date","remaincredit":100,"expiredate":"unknown"},
+        null, ["fake",12],
+        {"apikey":"second-key","remaincredit":10,"expiredate":"1900000000"}]}"#,
+    )
+    .await;
+    let err = stub.client().customers().list().await.unwrap_err();
+    assert!(!format!("{err:?} {err}").contains("valid-key"));
+    assert!(!err.is_retryable());
+    let Error::IncompleteCustomerList {
+        customers,
+        invalid_indices,
+        recovered_keys,
+    } = err
+    else {
+        panic!("expected partial list")
+    };
+    assert_eq!(invalid_indices, [1, 2, 3, 4, 5]);
+    assert_eq!(recovered_keys.len(), 2);
+    assert_eq!(recovered_keys[0].0, 1);
+    assert_eq!(recovered_keys[0].1.api_key(), "missing-balance");
+    assert_eq!(recovered_keys[1].0, 3);
+    assert_eq!(recovered_keys[1].1.api_key(), "bad-date");
+    assert_eq!(customers.len(), 2);
+    assert_eq!(customers[0].expire_date, 0);
+    assert_eq!(customers[1].api_key(), "second-key");
+    assert_eq!(customers[1].expire_date, 1_900_000_000);
 }
