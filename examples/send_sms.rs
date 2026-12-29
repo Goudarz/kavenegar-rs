@@ -16,18 +16,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let receptor = args.next().ok_or("usage: send_sms <receptor> <message>")?;
     let message = args.next().ok_or("usage: send_sms <receptor> <message>")?;
 
-    let client = Kavenegar::new(api_key);
+    let client = Kavenegar::builder(api_key).build()?;
 
     match client.sms().send([receptor], message).tag("example").await {
         Ok(sent) => {
             for m in sent {
-                println!("{} -> id {} ({})", m.receptor, m.message_id, m.status);
+                println!("id {} ({})", m.message_id, m.status);
             }
         }
         Err(Error::Api(e)) if e.status() == ApiStatus::InsufficientCredit => {
-            eprintln!("out of credit: {}", e.message());
+            return Err("out of credit".into());
         }
-        Err(e) if e.is_retryable() => eprintln!("transient failure, try again: {e}"),
+        Err(e) if e.is_retryable() => {
+            return Err(format!("check delivery before retrying: {e}").into());
+        }
         Err(e) => return Err(e.into()),
     }
 

@@ -17,20 +17,21 @@ async fn main() {
         std::process::exit(1);
     };
 
-    println!(
-        "key: {} chars, ending {}",
-        api_key.trim().chars().count(),
-        tail(&api_key)
-    );
     println!("host: {}\n", kavenegar::DEFAULT_BASE_URL);
 
-    let client = Kavenegar::new(api_key);
+    let client = match Kavenegar::builder(api_key).build() {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
     let mut blocked = None;
 
     // 1. The cheapest possible call. If this works, the transport works.
     print!("server clock          ... ");
     match client.utils().server_time().await {
-        Ok(t) => println!("ok — {} (unix {})", t.datetime, t.unix_time),
+        Ok(t) => println!("ok — unix {}", t.unix_time),
         Err(e) => {
             println!("{}", describe(&e));
             blocked = e.api_status();
@@ -41,8 +42,8 @@ async fn main() {
     print!("account info          ... ");
     match client.account().info().await {
         Ok(i) => println!(
-            "ok — {} Rials, type `{}`, expires {}",
-            i.remaining_credit, i.account_type, i.expire_date
+            "ok — {} Rials, expires {}",
+            i.remaining_credit, i.expire_date
         ),
         Err(e) => {
             println!("{}", describe(&e));
@@ -56,9 +57,6 @@ async fn main() {
         Ok(page) if page.is_empty() => println!("ok — none registered yet"),
         Ok(page) => {
             println!("ok — {} registered", page.total_count);
-            for t in &page {
-                println!("      · {} [{}]", t.name, t.approval_status);
-            }
         }
         Err(e) => println!("{}", describe(&e)),
     }
@@ -70,12 +68,6 @@ async fn main() {
         Ok(m) if m.is_empty() => println!("ok — nothing sent yet"),
         Ok(m) => {
             println!("ok — {} recent", m.len());
-            for msg in m {
-                println!(
-                    "      · {} -> {} ({})",
-                    msg.message_id, msg.receptor, msg.status
-                );
-            }
         }
         Err(e) => println!("{}", describe(&e)),
     }
@@ -120,11 +112,4 @@ fn describe(err: &Error) -> String {
         Error::Http(_) => format!("failed — could not reach the server: {err}"),
         other => format!("failed — {other}"),
     }
-}
-
-/// Shows just enough of the key to tell two apart, without printing it.
-fn tail(key: &str) -> String {
-    let chars: Vec<char> = key.trim().chars().collect();
-    let last: String = chars[chars.len().saturating_sub(4)..].iter().collect();
-    format!("...{last}")
 }

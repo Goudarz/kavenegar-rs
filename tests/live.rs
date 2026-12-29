@@ -81,10 +81,10 @@ async fn readonly_server_time() {
     };
 
     assert!(now.unix_time > 1_700_000_000, "implausible clock: {now:?}");
-    println!("server time: {} (unix {})", now.datetime, now.unix_time);
+    println!("server time (unix) {}", now.unix_time);
 }
 
-/// Confirms the API key is accepted and reports the balance.
+/// Confirms the key is accepted without printing the balance.
 #[tokio::test]
 #[ignore = "talks to the real API"]
 async fn readonly_account_info() {
@@ -92,10 +92,7 @@ async fn readonly_account_info() {
 
     match client.account().info().await {
         Ok(info) => {
-            println!(
-                "credit: {} Rials, type: {}, expires: {}",
-                info.remaining_credit, info.account_type, info.expire_date
-            );
+            println!("account info decoded");
             assert!(!info.account_type.is_empty());
         }
         Err(Error::Api(ref e)) if e.status() == ApiStatus::InvalidApiKey => {
@@ -126,9 +123,7 @@ async fn readonly_template_list() {
         "{} templates (page {} of {})",
         page.total_count, page.current_page, page.total_pages
     );
-    for template in &page {
-        println!("  {} [{}]", template.name, template.approval_status);
-    }
+    assert!(page.iter().all(|template| template.id > 0));
 }
 
 /// Reads recent sends. Needs the IP allowlist configured in the panel, so a
@@ -141,9 +136,7 @@ async fn readonly_latest_outbox() {
     match client.sms().latest_outbox().page_size(5).await {
         Ok(messages) => {
             println!("{} recent messages", messages.len());
-            for m in messages {
-                println!("  {} -> {} ({})", m.message_id, m.receptor, m.status);
-            }
+            assert!(messages.iter().all(|message| message.message_id > 0));
         }
         Err(Error::Api(ref e)) if e.status() == ApiStatus::AccessDenied => {
             eprintln!("skipped: latestoutbox needs an IP allowlist entry ({e})");
@@ -187,7 +180,7 @@ async fn sending_sms_round_trip() {
     assert_eq!(sent.len(), 1, "expected one result per recipient");
 
     let message = &sent[0];
-    println!("sent id {} status {}", message.message_id, message.status);
+    println!("send status {}", message.status);
     assert!(message.message_id > 0);
 
     // Delivery is asynchronous, so give it a few seconds before checking.
@@ -201,7 +194,10 @@ async fn sending_sms_round_trip() {
 
     assert_eq!(statuses.len(), 1);
     println!("status after 5s: {}", statuses[0].status);
-    assert_eq!(statuses[0].message_id, message.message_id);
+    assert!(
+        statuses[0].message_id == message.message_id,
+        "status belongs to a different message"
+    );
 }
 
 /// Sends a real one-time password through a template.
@@ -221,11 +217,11 @@ async fn sending_verify_lookup() {
 
     match client.verify().lookup(&receptor, &template, "48391").await {
         Ok(sent) => {
-            println!("otp sent id {} status {}", sent.message_id, sent.status);
+            println!("OTP status {}", sent.status);
             assert!(sent.message_id > 0);
         }
         Err(Error::Api(ref e)) if e.status() == ApiStatus::TemplateNotFound => {
-            panic!("no template named `{template}`: {e}");
+            panic!("test template unavailable {e}");
         }
         Err(e) => {
             skip_if_blocked!(e);
