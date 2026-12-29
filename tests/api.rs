@@ -610,6 +610,145 @@ async fn account_settings_have_one_value_per_parameter() {
     );
 }
 
+#[tokio::test]
+async fn status_history_and_cancellation_use_distinct_identifiers() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[{"messageid":"42","localid":123,"status":10}]}"#,
+    )
+    .await;
+    let c = stub.client();
+    let sms = c.sms();
+    assert!(sms.status([42]).await.unwrap()[0].status.is_delivered());
+    stub.assert_post("sms/status", &[("messageid", "42")]);
+
+    let items = sms.status_by_local_id([123, 124]).await.unwrap();
+    assert_eq!(items[0].local_id.as_deref(), Some("123"));
+    stub.assert_post("sms/statuslocalmessageid", &[("localid", "123,124")]);
+
+    sms.status_by_receptor("+98912", 10)
+        .end_date(20)
+        .await
+        .unwrap();
+    stub.assert_post(
+        "sms/statusbyreceptor",
+        &[
+            ("receptor", "+98912"),
+            ("startdate", "10"),
+            ("enddate", "20"),
+        ],
+    );
+    sms.select([42, 43]).await.unwrap();
+    stub.assert_post("sms/select", &[("messageid", "42,43")]);
+    sms.select_outbox(10)
+        .end_date(20)
+        .sender("1000")
+        .await
+        .unwrap();
+    stub.assert_post(
+        "sms/selectoutbox",
+        &[("sender", "1000"), ("startdate", "10"), ("enddate", "20")],
+    );
+    sms.cancel([43]).await.unwrap();
+    stub.assert_post("sms/cancel", &[("messageid", "43")]);
+}
+
+#[tokio::test]
+async fn inbox_and_outbox_filters_use_form_values() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[{"sumcount":"3","sumpart":4}]}"#,
+    )
+    .await;
+    let c = stub.client();
+    let sms = c.sms();
+    let sent = sms
+        .count_outbox(10)
+        .end_date(20)
+        .status(MessageStatus::Delivered)
+        .await
+        .unwrap();
+    assert_eq!((sent.sum_count, sent.sum_part), (3, 4));
+    stub.assert_post(
+        "sms/countoutbox",
+        &[("startdate", "10"), ("enddate", "20"), ("status", "10")],
+    );
+    let received = sms
+        .count_inbox(10)
+        .end_date(20)
+        .is_read(false)
+        .line_number("1000")
+        .await
+        .unwrap();
+    assert_eq!(received.sum_count, 3);
+    stub.assert_post(
+        "sms/countinbox",
+        &[
+            ("startdate", "10"),
+            ("enddate", "20"),
+            ("isread", "0"),
+            ("linenumber", "1000"),
+        ],
+    );
+
+    let stub = Stub::start("200 OK", r#"{"return":{"status":200},"entries":[]}"#).await;
+    stub.client().sms().receive("1000").await.unwrap();
+    stub.assert_post("sms/receive", &[("linenumber", "1000"), ("isread", "0")]);
+    let c = stub.client();
+    c.sms().inbox_paged("1000").await.unwrap();
+    stub.assert_post("sms/inboxpaged", &[("linenumber", "1000"), ("isread", "0")]);
+    c.sms()
+        .inbox_paged("1000")
+        .already_read()
+        .start_date(100)
+        .end_date(172_900)
+        .page(2)
+        .await
+        .unwrap();
+    stub.assert_post(
+        "sms/inboxpaged",
+        &[
+            ("linenumber", "1000"),
+            ("isread", "1"),
+            ("startdate", "100"),
+            ("enddate", "172900"),
+            ("pagenumber", "2"),
+        ],
+    );
+}
+
+#[cfg(feature = "call")]
+#[tokio::test]
+async fn tts_round_trips_persian_text_and_distinct_local_ids() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[{"messageid":1},{"messageid":2}]}"#,
+    )
+    .await;
+    let calls = stub
+        .client()
+        .call()
+        .text_to_speech(["0912", "0913"], "سلام + &")
+        .local_ids(["id-a", "id-b"])
+        .schedule_at(1234)
+        .repeat(2)
+        .tag("reminder")
+        .await
+        .unwrap();
+    assert_eq!(calls.len(), 2);
+    stub.assert_post(
+        "call/maketts",
+        &[
+            ("receptor", "0912,0913"),
+            ("message", "سلام + &"),
+            ("localid", "id-a,id-b"),
+            ("date", "1234"),
+            ("repeat", "2"),
+            ("tag", "reminder"),
+        ],
+    );
+}
+
 #[cfg(feature = "utils")]
 #[tokio::test]
 async fn server_clock_and_credit_need_no_parameters() {
@@ -701,4 +840,34 @@ async fn quoted_status_and_null_message_still_check_http_and_api_status() {
             Err(Error::Decode { .. })
         ));
     }
+}
+
+#[cfg(feature = "call")]
+#[tokio::test]
+async fn voice_limit_counts_characters_and_refuses_oversized_text_locally() {
+    let stub = Stub::start(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":{"messageid":7}}"#,
+    )
+    .await;
+    let c = stub.client();
+    let limit = kavenegar::call::MAX_TTS_CHARS;
+    for text in ["س".repeat(limit + 1), "a".repeat(2_000_000)] {
+        assert!(matches!(
+            c.call().text_to_speech(["0912"], text).await,
+            Err(Error::InvalidParameter {
+                parameter: "message",
+                ..
+            })
+        ));
+    }
+    assert!(stub.requests.lock().unwrap().is_empty());
+    assert_eq!(
+        c.call()
+            .text_to_speech(["0912"], "س".repeat(limit))
+            .await
+            .unwrap()[0]
+            .message_id,
+        7
+    );
 }

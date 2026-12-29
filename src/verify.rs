@@ -442,7 +442,14 @@ impl<'a> IntoFuture for LookupBuilder<'a> {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             let (client, params) = self.into_params()?;
-            client.call_one(Verb::Post, MODULE, "lookup", params).await
+            client
+                .call_send(MODULE, "lookup", params, 1)
+                .await?
+                .pop()
+                .ok_or_else(|| Error::UnconfirmedSend {
+                    method: "lookup",
+                    message_ids: Vec::new(),
+                })
         })
     }
 }

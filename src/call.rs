@@ -3,7 +3,7 @@
 use std::future::IntoFuture;
 
 use crate::check;
-use crate::client::{BoxFuture, Kavenegar, Verb};
+use crate::client::{BoxFuture, Kavenegar};
 use crate::error::{Error, Result};
 use crate::models::Message;
 
@@ -11,6 +11,9 @@ const MODULE: &str = "call";
 
 /// The most recipients Kavenegar accepts in one call request.
 const MAX_RECIPIENTS: usize = 200;
+
+/// Local safety limit in Unicode scalar values. The TTS guide gives no specific maximum.
+pub const MAX_TTS_CHARS: usize = 1_800;
 
 /// The most redial attempts Kavenegar documents for an unanswered call.
 const MAX_REPEAT: u8 = 5;
@@ -27,7 +30,7 @@ impl<'a> CallService<'a> {
     }
 
     /// Places a call that reads the given text aloud, to up to 200
-    /// recipients.
+    /// recipients. This client limits a call to [`MAX_TTS_CHARS`] characters.
     ///
     /// ```no_run
     /// # async fn run(client: kavenegar::Kavenegar) -> Result<(), kavenegar::Error> {
@@ -45,7 +48,7 @@ impl<'a> CallService<'a> {
     ) -> TextToSpeechBuilder<'a> {
         TextToSpeechBuilder {
             client: self.client,
-            receptors: receptors.into_iter().map(Into::into).collect(),
+            receptors: check::batch(receptors, MAX_RECIPIENTS),
             message: message.into(),
             date: None,
             local_ids: Vec::new(),
@@ -77,7 +80,6 @@ impl std::fmt::Debug for TextToSpeechBuilder<'_> {
             .field("date", &self.date)
             .field("local_ids", &self.local_ids.len())
             .field("repeat", &self.repeat)
-            .field("tag", &self.tag)
             .finish_non_exhaustive()
     }
 }
@@ -92,7 +94,7 @@ impl<'a> TextToSpeechBuilder<'a> {
     /// Attaches your own identifiers, one per recipient. A repeated id is
     /// treated as a duplicate and not called again.
     pub fn local_ids(mut self, local_ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.local_ids = local_ids.into_iter().map(Into::into).collect();
+        self.local_ids = check::batch(local_ids, MAX_RECIPIENTS);
         self
     }
 
@@ -123,13 +125,16 @@ impl<'a> TextToSpeechBuilder<'a> {
         if self.receptors.len() > MAX_RECIPIENTS {
             return Err(Error::invalid(
                 "receptors",
-                format!(
-                    "at most {MAX_RECIPIENTS} recipients per call, got {}",
-                    self.receptors.len()
-                ),
+                format!("at most {MAX_RECIPIENTS} recipients per call"),
             ));
         }
         check::numbers("receptors", &self.receptors)?;
+        if self.message.chars().nth(MAX_TTS_CHARS).is_some() {
+            return Err(Error::invalid(
+                "message",
+                format!("at most {MAX_TTS_CHARS} characters per call"),
+            ));
+        }
         if self.message.trim().is_empty() {
             return Err(Error::invalid("message", "must not be empty"));
         }
@@ -146,6 +151,17 @@ impl<'a> TextToSpeechBuilder<'a> {
                 ),
             ));
         }
+        if self
+            .local_ids
+            .iter()
+            .any(|id| id.trim().is_empty() || id.contains(',') || id.contains(char::is_control))
+        {
+            return Err(Error::invalid(
+                "local_ids",
+                "use one non-empty identifier per value, without commas or controls",
+            ));
+        }
+        check::unique_ids(&self.local_ids)?;
         if let Some(repeat) = self.repeat
             && repeat > MAX_REPEAT
         {
@@ -160,6 +176,12 @@ impl<'a> TextToSpeechBuilder<'a> {
             ("message", self.message),
         ];
         if let Some(date) = self.date {
+            if date < 0 {
+                return Err(Error::invalid(
+                    "date",
+                    "must be a nonnegative Unix timestamp",
+                ));
+            }
             params.push(("date", date.to_string()));
         }
         if !self.local_ids.is_empty() {
@@ -181,10 +203,9 @@ impl<'a> IntoFuture for TextToSpeechBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
+            let expected = self.receptors.len();
             let (client, params) = self.into_params()?;
-            client
-                .call_list(Verb::Post, MODULE, "maketts", params)
-                .await
+            client.call_send(MODULE, "maketts", params, expected).await
         })
     }
 }
@@ -194,8 +215,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_ids_cannot_inject_extra_identifiers() {
+        let client = crate::client::local_test_client();
+        for bad in ["", " ", "a,b", "a\nb"] {
+            let result = client
+                .call()
+                .text_to_speech(["0912"], "x")
+                .local_ids([bad])
+                .into_params();
+            assert!(matches!(
+                result,
+                Err(Error::InvalidParameter {
+                    parameter: "local_ids",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
     fn repeat_is_capped_at_five() {
-        let c = Kavenegar::new("test-key");
+        let c = crate::client::local_test_client();
         assert!(
             c.call()
                 .text_to_speech(["0912"], "hello")
@@ -220,7 +260,7 @@ mod tests {
 
     #[test]
     fn tts_builds_the_expected_form() {
-        let c = Kavenegar::new("test-key");
+        let c = crate::client::local_test_client();
         let (_, params) = c
             .call()
             .text_to_speech(["0912", "0913"], "سفارش شما ارسال شد")

@@ -50,6 +50,26 @@ pub(crate) fn number(parameter: &'static str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// Collect one excess item so a builder can reject oversized input without
+/// first exhausting a large or unbounded iterator.
+#[cfg(any(feature = "sms", feature = "line", feature = "call"))]
+pub(crate) fn batch<T>(values: impl IntoIterator<Item = impl Into<T>>, max: usize) -> Vec<T> {
+    values.into_iter().take(max + 1).map(Into::into).collect()
+}
+
+#[cfg(any(
+    feature = "sms",
+    feature = "line",
+    feature = "verify",
+    feature = "media"
+))]
+pub(crate) fn positive(parameter: &'static str, value: u32) -> Result<()> {
+    if value == 0 {
+        return Err(Error::invalid(parameter, "must be at least 1"));
+    }
+    Ok(())
+}
+
 /// Checks every number in a list. See [`number`].
 #[cfg_attr(
     not(any(feature = "sms", feature = "call", feature = "line")),
@@ -89,6 +109,38 @@ pub(crate) fn tag(value: &str) -> Result<()> {
         return Err(Error::invalid(
             "tag",
             "may contain only English letters, digits, `-` and `_`",
+        ));
+    }
+    Ok(())
+}
+
+/// Media endpoints and both SMS send methods use the same GUID format.
+/// Accept a bare 32-digit hex value or the hyphenated 8-4-4-4-12 form.
+#[cfg(any(feature = "media", feature = "sms"))]
+pub(crate) fn media_id(parameter: &'static str, id: &str) -> Result<()> {
+    let valid = match id.len() {
+        32 => id.bytes().all(|b| b.is_ascii_hexdigit()),
+        36 => id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        }),
+        _ => false,
+    };
+    if !valid {
+        return Err(Error::invalid(parameter, "expected a media GUID"));
+    }
+    Ok(())
+}
+
+/// Avoid ambiguous deduplication within a single paid batch. A caller
+/// can still reuse the same IDs in a later reconciliation request.
+#[cfg(any(feature = "sms", feature = "call"))]
+pub(crate) fn unique_ids<T: Eq + std::hash::Hash>(ids: &[T]) -> Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    if ids.iter().any(|id| !seen.insert(id)) {
+        return Err(Error::invalid(
+            "local_ids",
+            "use a distinct ID for each recipient",
         ));
     }
     Ok(())

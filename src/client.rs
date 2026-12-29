@@ -23,7 +23,6 @@ use serde_json::value::RawValue;
 #[cfg(any(
     feature = "sms",
     feature = "verify",
-    feature = "call",
     feature = "account",
     feature = "line",
     feature = "media",
@@ -92,7 +91,46 @@ pub struct Kavenegar {
     inner: Arc<Inner>,
 }
 
+// All clones share the same fixed window. Never hold the lock over I/O.
+#[cfg(any(feature = "sms", feature = "verify", feature = "call"))]
+struct SendLimit {
+    max: usize,
+    period: Duration,
+    window: std::sync::Mutex<(std::time::Instant, usize)>,
+}
+
+#[cfg(any(feature = "sms", feature = "verify", feature = "call"))]
+impl SendLimit {
+    fn new((max, period): (usize, Duration)) -> Result<Self> {
+        if max == 0 || period.is_zero() {
+            return Err(Error::invalid(
+                "send_limit",
+                "both the limit and duration must be positive",
+            ));
+        }
+        Ok(Self {
+            max,
+            period,
+            window: std::sync::Mutex::new((std::time::Instant::now(), 0)),
+        })
+    }
+
+    fn reserve(&self, recipients: usize) -> Result<()> {
+        let mut window = self.window.lock().map_err(|_| Error::SendLimitExceeded)?;
+        if window.0.elapsed() >= self.period {
+            *window = (std::time::Instant::now(), 0);
+        }
+        if recipients > self.max - window.1 {
+            return Err(Error::SendLimitExceeded);
+        }
+        window.1 += recipients;
+        Ok(())
+    }
+}
+
 struct Inner {
+    #[cfg(any(feature = "sms", feature = "verify", feature = "call"))]
+    send_limit: Option<SendLimit>,
     api_key: Zeroizing<String>,
     base_url: String,
     http: reqwest::Client,
@@ -121,6 +159,8 @@ impl Kavenegar {
     /// a pre-configured [`reqwest::Client`].
     pub fn builder(api_key: impl Into<String>) -> ClientBuilder {
         ClientBuilder {
+            #[cfg(any(feature = "sms", feature = "verify", feature = "call"))]
+            send_limit: None,
             api_key: Zeroizing::new(api_key.into()),
             base_url: DEFAULT_BASE_URL.to_owned(),
             timeout: Some(Duration::from_secs(30)),
@@ -193,7 +233,7 @@ impl Kavenegar {
 
     /// Runs a request whose `entries` is a list, mapping a missing or null
     /// `entries` to an empty vector.
-    #[cfg(any(feature = "sms", feature = "line", feature = "call"))]
+    #[cfg(any(feature = "sms", feature = "line"))]
     pub(crate) async fn call_list<T: DeserializeOwned>(
         &self,
         verb: Verb,
@@ -207,6 +247,87 @@ impl Kavenegar {
             None => Ok(Vec::new()),
             Some(raw) => response.decode_list(raw),
         }
+    }
+
+    #[cfg(any(feature = "sms", feature = "verify", feature = "call"))]
+    pub(crate) fn reserve_sends(&self, recipients: usize) -> Result<()> {
+        if let Some(limit) = &self.inner.send_limit {
+            limit.reserve(recipients)?;
+        }
+        Ok(())
+    }
+
+    /// Borrow each record from the bounded response. This lets operations
+    /// with side effects recover valid data if another entry is malformed.
+    #[cfg(any(feature = "sms", feature = "call", feature = "verify",))]
+    pub(crate) async fn call_batch<T>(
+        &self,
+        module: &str,
+        method: &'static str,
+        params: Vec<(&'static str, String)>,
+        decode: impl FnOnce(Vec<&RawValue>) -> Result<T>,
+    ) -> Result<T> {
+        let response = self.fetch(Verb::Post, module, method, params).await?;
+        let rows = match response.envelope()?.entries {
+            None => Vec::new(),
+            Some(raw) if is_json_array(raw.get()) => {
+                serde_json::from_str::<crate::de::BoundedList<&RawValue>>(raw.get())
+                    .map_err(|source| response.decode_error(source))?
+                    .0
+            }
+            Some(raw) => vec![raw],
+        };
+        decode(rows)
+    }
+
+    /// A list query can legitimately be empty. A send requires a receipt.
+    #[cfg(any(feature = "sms", feature = "call", feature = "verify"))]
+    pub(crate) async fn call_send(
+        &self,
+        module: &str,
+        method: &'static str,
+        params: Vec<(&'static str, String)>,
+        expected: usize,
+    ) -> Result<Vec<crate::Message>> {
+        self.reserve_sends(expected)?;
+        self.call_batch(module, method, params, |rows| {
+            let mut messages = Vec::with_capacity(expected);
+            if rows.len() == expected {
+                for raw in &rows {
+                    let Ok(Object(message)) =
+                        serde_json::from_str::<Object<crate::Message>>(raw.get())
+                    else {
+                        break;
+                    };
+                    if message.message_id <= 0 {
+                        break;
+                    }
+                    messages.push(message);
+                }
+                if messages.len() == expected {
+                    return Ok(messages);
+                }
+            }
+
+            // Recover only IDs on the error path, even if an unrelated field
+            // in a receipt is invalid. Never include these IDs in log output.
+            #[derive(Deserialize)]
+            struct Receipt {
+                #[serde(deserialize_with = "crate::de::lenient_i64")]
+                messageid: i64,
+            }
+            let message_ids = rows
+                .into_iter()
+                .filter_map(|row| serde_json::from_str::<Object<Receipt>>(row.get()).ok())
+                .map(|record| record.0.messageid)
+                .filter(|&id| id > 0)
+                .collect();
+            Err(Error::UnconfirmedSend {
+                method,
+                message_ids,
+            })
+        })
+        .await
     }
 
     /// Runs a request whose `entries` is a single object.
@@ -470,12 +591,7 @@ impl Response<'_> {
 
     /// Decodes an `entries` value holding a list. A bare object, which some
     /// endpoints send for a single result, becomes a one-element list.
-    #[cfg(any(
-        feature = "sms",
-        feature = "verify",
-        feature = "line",
-        feature = "call"
-    ))]
+    #[cfg(any(feature = "sms", feature = "verify", feature = "line"))]
     fn decode_list<T: DeserializeOwned>(&self, raw: &RawValue) -> Result<Vec<T>> {
         let json = raw.get();
         if is_json_array(json) {
@@ -658,6 +774,8 @@ fn truncate(body: &str) -> String {
 /// Builds a [`Kavenegar`] client with non-default settings.
 #[must_use = "a builder does nothing until `build` is called"]
 pub struct ClientBuilder {
+    #[cfg(any(feature = "sms", feature = "verify", feature = "call"))]
+    send_limit: Option<(usize, Duration)>,
     api_key: Zeroizing<String>,
     base_url: String,
     timeout: Option<Duration>,
@@ -678,6 +796,18 @@ impl std::fmt::Debug for ClientBuilder {
 }
 
 impl ClientBuilder {
+    /// Caps attempted SMS, OTP and voice recipients per fixed time window.
+    /// No limit by default. The counter is shared by clones of this client.
+    /// A request counts even if the outcome is uncertain. This is a local
+    /// guard, independent of message parts, fallback calls and account charges.
+    /// Rebuilding the client resets the window. Enforce distributed limits
+    /// and per-user authorization in the application.
+    #[cfg(any(feature = "sms", feature = "verify", feature = "call"))]
+    pub fn send_limit(mut self, recipients: usize, period: Duration) -> Self {
+        self.send_limit = Some((recipients, period));
+        self
+    }
+
     /// Sets the total request timeout. Defaults to 30 seconds.
     ///
     /// Ignored when [`ClientBuilder::http_client`] supplies a client, since
@@ -796,6 +926,8 @@ impl ClientBuilder {
 
         Ok(Kavenegar {
             inner: Arc::new(Inner {
+                #[cfg(any(feature = "sms", feature = "verify", feature = "call"))]
+                send_limit: self.send_limit.map(SendLimit::new).transpose()?,
                 api_key,
                 base_url,
                 http,
@@ -882,6 +1014,16 @@ pub(crate) fn local_test_client() -> Kavenegar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(feature = "sms", feature = "verify", feature = "call"))]
+    #[test]
+    fn send_limit_resets_at_a_window_boundary() {
+        let limit = SendLimit::new((1, Duration::from_secs(60))).unwrap();
+        limit.reserve(1).unwrap();
+        assert!(limit.reserve(1).is_err());
+        limit.window.lock().unwrap().0 -= limit.period;
+        limit.reserve(1).unwrap();
+    }
 
     #[cfg(not(any(feature = "rustls-tls", feature = "native-tls")))]
     #[test]

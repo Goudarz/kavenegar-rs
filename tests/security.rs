@@ -381,6 +381,86 @@ async fn tiny_objects_cannot_expand_into_unbounded_response_lists() {
 }
 
 #[tokio::test]
+async fn request_limit_is_atomic_across_clones_and_counts_recipients() {
+    use std::time::Duration;
+    let (base, seen) = raw_server(http_response(
+        "200 OK",
+        r#"{"return":{"status":200},"entries":[{"messageid":1},{"messageid":2}]}"#,
+    ))
+    .await;
+    let c = Kavenegar::builder(KEY)
+        .base_url(base)
+        .send_limit(2, Duration::from_secs(60))
+        .build()
+        .unwrap();
+    let another = c.clone();
+    // An invalid local parameter never consumes a reservation.
+    assert!(matches!(
+        c.sms().send(["1,2"], "test").await,
+        Err(Error::InvalidParameter { .. })
+    ));
+    let (a, b) = tokio::join!(
+        async { c.sms().send(["0912", "0913"], "test").await },
+        async {
+            another
+                .sms()
+                .send_array(["0914", "0915"], ["test", "test"])
+                .sender("1000")
+                .await
+        },
+    );
+    assert!(matches!(
+        (a, b),
+        (Ok(_), Err(Error::SendLimitExceeded)) | (Err(Error::SendLimitExceeded), Ok(_))
+    ));
+    #[cfg(feature = "verify")]
+    assert!(matches!(
+        c.verify().lookup("0912", "Login", "123456").await,
+        Err(Error::SendLimitExceeded)
+    ));
+    #[cfg(feature = "call")]
+    assert!(matches!(
+        c.call().text_to_speech(["0912"], "test").await,
+        Err(Error::SendLimitExceeded)
+    ));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    // Reconciliation is still possible.
+    c.sms().status([1, 2]).await.unwrap();
+    assert_eq!(seen.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_uncertain_send_does_not_restore_the_reservation() {
+    use std::time::Duration;
+    assert!(
+        Kavenegar::builder(KEY)
+            .send_limit(0, Duration::from_secs(60))
+            .build()
+            .is_err()
+    );
+    assert!(
+        Kavenegar::builder(KEY)
+            .send_limit(1, Duration::ZERO)
+            .build()
+            .is_err()
+    );
+    let (base, seen) = raw_server(http_response("502 Bad Gateway", "gateway")).await;
+    let client = Kavenegar::builder(KEY)
+        .base_url(base)
+        .send_limit(1, Duration::from_secs(60))
+        .build()
+        .unwrap();
+    assert!(matches!(
+        client.sms().send(["0912"], "test").await,
+        Err(Error::UnexpectedStatus { .. })
+    ));
+    let err = client.sms().send(["0912"], "test").await.unwrap_err();
+    assert!(matches!(err, Error::SendLimitExceeded));
+    assert!(!err.is_retryable());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn all_service_responses_require_object_records() {
     for body in [
         r#"[{"status":200},[{"messageid":1}]]"#,

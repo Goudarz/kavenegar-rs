@@ -19,6 +19,9 @@ const MAX_RECIPIENTS: usize = 200;
 /// The most message ids Kavenegar accepts in one status, select or cancel call.
 const MAX_MESSAGE_IDS: usize = 500;
 
+/// Local status queries have a separate documented batch limit.
+const MAX_LOCAL_IDS: usize = 3_000;
+
 /// The most records `latestoutbox` returns, and its default.
 const MAX_OUTBOX_PAGE: u32 = 500;
 
@@ -56,7 +59,7 @@ impl<'a> SmsService<'a> {
     ) -> SendBuilder<'a> {
         SendBuilder {
             client: self.client,
-            receptors: receptors.into_iter().map(Into::into).collect(),
+            receptors: check::batch(receptors, MAX_RECIPIENTS),
             message: message.into(),
             sender: None,
             date: None,
@@ -66,6 +69,7 @@ impl<'a> SmsService<'a> {
             tag: None,
             policy: None,
             media_id: None,
+            domestic_messenger: false,
         }
     }
 
@@ -96,8 +100,8 @@ impl<'a> SmsService<'a> {
     ) -> SendArrayBuilder<'a> {
         SendArrayBuilder {
             client: self.client,
-            receptors: receptors.into_iter().map(Into::into).collect(),
-            messages: messages.into_iter().map(Into::into).collect(),
+            receptors: check::batch(receptors, MAX_RECIPIENTS),
+            messages: check::batch(messages, MAX_RECIPIENTS),
             senders: Vec::new(),
             date: None,
             message_types: Vec::new(),
@@ -106,6 +110,7 @@ impl<'a> SmsService<'a> {
             tag: None,
             policy: None,
             media_id: None,
+            domestic_messenger: false,
         }
     }
 
@@ -135,14 +140,20 @@ impl<'a> SmsService<'a> {
     /// # Errors
     ///
     /// Returns [`Error::InvalidParameter`], before
-    /// anything is sent, if `local_ids` is empty. Otherwise returns
+    /// anything is sent, if `local_ids` is empty or exceeds 3000 ids. Otherwise returns
     /// [`Error::Api`] when Kavenegar refuses the request, or
     /// another [`Error`] if it cannot be sent or decoded.
     pub async fn status_by_local_id(
         self,
         local_ids: impl IntoIterator<Item = i64>,
     ) -> Result<Vec<Message>> {
-        let ids = join_ids(local_ids);
+        let ids: Vec<i64> = check::batch(local_ids, MAX_LOCAL_IDS);
+        if ids.len() > MAX_LOCAL_IDS {
+            return Err(Error::invalid(
+                "local_ids",
+                format!("at most {MAX_LOCAL_IDS} per call"),
+            ));
+        }
         if ids.is_empty() {
             return Err(Error::invalid("local_ids", "must not be empty"));
         }
@@ -151,7 +162,7 @@ impl<'a> SmsService<'a> {
                 Verb::Post,
                 MODULE,
                 "statuslocalmessageid",
-                vec![("localid", ids)],
+                vec![("localid", join_ids(ids))],
             )
             .await
     }
@@ -266,17 +277,21 @@ impl<'a> SmsService<'a> {
     }
 
     /// Fetches received messages a page at a time, 200 per page.
+    /// The default is unread (`isread=0`). Use [`InboxPagedBuilder::already_read`]
+    /// for messages already marked read.
     ///
     /// Like [`SmsService::receive`], Kavenegar marks every message it returns
     /// as read, so asking for [`InboxPagedBuilder::unread`] twice does not
     /// return the same messages twice. What this adds is a date window and
     /// page counters. The window defaults to the last two days, which is also
-    /// the widest allowed.
+    /// the widest allowed. For unread results, `total_count` excludes the
+    /// returned records. Fetch the first page again after a full batch to
+    /// avoid skipping records as the unread list shrinks.
     ///
     /// ```no_run
     /// # async fn run(client: kavenegar::Kavenegar) -> Result<(), kavenegar::Error> {
     /// let page = client.sms().inbox_paged("3000202030").unread().await?;
-    /// println!("{} of {}", page.len(), page.total_count);
+    /// println!("{} received, {} remaining", page.len(), page.total_count);
     /// # Ok(())
     /// # }
     /// ```
@@ -284,7 +299,7 @@ impl<'a> SmsService<'a> {
         InboxPagedBuilder {
             client: self.client,
             line_number: line_number.into(),
-            is_read: None,
+            is_read: false,
             start_date: None,
             end_date: None,
             page_number: None,
@@ -320,6 +335,7 @@ pub struct SendBuilder<'a> {
     tag: Option<String>,
     policy: Option<String>,
     media_id: Option<String>,
+    domestic_messenger: bool,
 }
 
 impl std::fmt::Debug for SendBuilder<'_> {
@@ -327,14 +343,11 @@ impl std::fmt::Debug for SendBuilder<'_> {
         f.debug_struct("SendBuilder")
             .field("recipients", &self.receptors.len())
             .field("message_chars", &self.message.chars().count())
-            .field("sender", &self.sender)
+            .field("has_sender", &self.sender.is_some())
             .field("date", &self.date)
             .field("message_type", &self.message_type)
             .field("local_ids", &self.local_ids.len())
             .field("hide", &self.hide)
-            .field("tag", &self.tag)
-            .field("policy", &self.policy)
-            .field("media_id", &self.media_id)
             .finish_non_exhaustive()
     }
 }
@@ -365,7 +378,7 @@ impl<'a> SendBuilder<'a> {
     /// Supply exactly one per recipient. Kavenegar treats a repeated local id
     /// as a duplicate: it does not send again, and returns the earlier record.
     pub fn local_ids(mut self, local_ids: impl IntoIterator<Item = i64>) -> Self {
-        self.local_ids = local_ids.into_iter().collect();
+        self.local_ids = check::batch(local_ids, MAX_RECIPIENTS);
         self
     }
 
@@ -403,18 +416,32 @@ impl<'a> SendBuilder<'a> {
         self
     }
 
+    /// Declares that every possible delivery line is a domestic messenger
+    /// line. This enables the 4,000 character limit for text-only messages.
+    /// A media attachment already implies this. It does not change routing.
+    pub fn domestic_messenger(mut self) -> Self {
+        self.domestic_messenger = true;
+        self
+    }
+
     fn into_params(self) -> Result<(&'a Kavenegar, Vec<(&'static str, String)>)> {
         check_recipient_count(self.receptors.len())?;
         check::numbers("receptors", &self.receptors)?;
-        if self.message.trim().is_empty() {
-            return Err(Error::invalid("message", "must not be empty"));
-        }
+        check_message(
+            "message",
+            &self.message,
+            self.domestic_messenger || self.media_id.is_some(),
+        )?;
         if let Some(sender) = &self.sender {
             check::number("sender", sender)?;
+            if self.message_type.is_some() && self.policy.is_none() {
+                check_display_line(sender)?;
+            }
         }
         if let Some(tag) = &self.tag {
             check::tag(tag)?;
         }
+        check::unique_ids(&self.local_ids)?;
         if !self.local_ids.is_empty() && self.local_ids.len() != self.receptors.len() {
             return Err(Error::invalid(
                 "local_ids",
@@ -434,6 +461,12 @@ impl<'a> SendBuilder<'a> {
             params.push(("sender", sender));
         }
         if let Some(date) = self.date {
+            if date < 0 {
+                return Err(Error::invalid(
+                    "date",
+                    "must be a nonnegative Unix timestamp",
+                ));
+            }
             params.push(("date", date.to_string()));
         }
         if let Some(message_type) = self.message_type {
@@ -448,12 +481,7 @@ impl<'a> SendBuilder<'a> {
         if let Some(tag) = self.tag {
             params.push(("tag", tag));
         }
-        if let Some(policy) = self.policy {
-            params.push(("policy", policy));
-        }
-        if let Some(media_id) = self.media_id {
-            params.push(("mediaid", media_id));
-        }
+        add_routing(&mut params, self.policy, self.media_id)?;
         Ok((self.client, params))
     }
 }
@@ -464,8 +492,9 @@ impl<'a> IntoFuture for SendBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
+            let expected = self.receptors.len();
             let (client, params) = self.into_params()?;
-            client.call_list(Verb::Post, MODULE, "send", params).await
+            client.call_send(MODULE, "send", params, expected).await
         })
     }
 }
@@ -486,6 +515,7 @@ pub struct SendArrayBuilder<'a> {
     tag: Option<String>,
     policy: Option<String>,
     media_id: Option<String>,
+    domestic_messenger: bool,
 }
 
 impl std::fmt::Debug for SendArrayBuilder<'_> {
@@ -493,14 +523,11 @@ impl std::fmt::Debug for SendArrayBuilder<'_> {
         f.debug_struct("SendArrayBuilder")
             .field("recipients", &self.receptors.len())
             .field("messages", &self.messages.len())
-            .field("senders", &self.senders)
+            .field("senders", &self.senders.len())
             .field("date", &self.date)
             .field("message_types", &self.message_types)
             .field("local_ids", &self.local_ids.len())
             .field("hide", &self.hide)
-            .field("tag", &self.tag)
-            .field("policy", &self.policy)
-            .field("media_id", &self.media_id)
             .finish_non_exhaustive()
     }
 }
@@ -509,13 +536,19 @@ impl<'a> SendArrayBuilder<'a> {
     /// Sends every message from one line.
     pub fn sender(mut self, sender: impl Into<String>) -> Self {
         let sender = sender.into();
-        self.senders = vec![sender; self.receptors.len().max(1)];
+        // Never replicate an unbounded invalid input across a whole batch.
+        // Leave validation to into_params so setters stay infallible.
+        self.senders = if check::number("senders", &sender).is_ok() {
+            vec![sender; self.receptors.len().max(1)]
+        } else {
+            vec![String::new()]
+        };
         self
     }
 
     /// Sends each message from its own line, one per recipient.
     pub fn senders(mut self, senders: impl IntoIterator<Item = impl Into<String>>) -> Self {
-        self.senders = senders.into_iter().map(Into::into).collect();
+        self.senders = check::batch(senders, MAX_RECIPIENTS);
         self
     }
 
@@ -533,7 +566,7 @@ impl<'a> SendArrayBuilder<'a> {
 
     /// Sets a presentation type per message.
     pub fn message_types(mut self, types: impl IntoIterator<Item = MessageType>) -> Self {
-        self.message_types = types.into_iter().collect();
+        self.message_types = check::batch(types, MAX_RECIPIENTS);
         self
     }
 
@@ -541,7 +574,7 @@ impl<'a> SendArrayBuilder<'a> {
     ///
     /// As with [`SendBuilder::local_ids`], a repeated id is not sent again.
     pub fn local_ids(mut self, local_ids: impl IntoIterator<Item = i64>) -> Self {
-        self.local_ids = local_ids.into_iter().collect();
+        self.local_ids = check::batch(local_ids, MAX_RECIPIENTS);
         self
     }
 
@@ -571,6 +604,14 @@ impl<'a> SendArrayBuilder<'a> {
         self
     }
 
+    /// Declares that every possible delivery line is a domestic messenger
+    /// line. This enables the 4,000 character limit for text-only messages.
+    /// A media attachment already implies this. It does not change routing.
+    pub fn domestic_messenger(mut self) -> Self {
+        self.domestic_messenger = true;
+        self
+    }
+
     fn into_params(self) -> Result<(&'a Kavenegar, Vec<(&'static str, String)>)> {
         check_recipient_count(self.receptors.len())?;
         check::numbers("receptors", &self.receptors)?;
@@ -584,8 +625,12 @@ impl<'a> SendArrayBuilder<'a> {
                 ),
             ));
         }
-        if self.messages.iter().any(|m| m.trim().is_empty()) {
-            return Err(Error::invalid("messages", "no message may be empty"));
+        for message in &self.messages {
+            check_message(
+                "messages",
+                message,
+                self.domestic_messenger || self.media_id.is_some(),
+            )?;
         }
         if !self.message_types.is_empty() && self.message_types.len() != self.receptors.len() {
             return Err(Error::invalid(
@@ -615,9 +660,15 @@ impl<'a> SendArrayBuilder<'a> {
             ));
         }
         check::numbers("senders", &self.senders)?;
+        if !self.message_types.is_empty() && self.policy.is_none() {
+            for line in &self.senders {
+                check_display_line(line)?;
+            }
+        }
         if let Some(tag) = &self.tag {
             check::tag(tag)?;
         }
+        check::unique_ids(&self.local_ids)?;
         if !self.local_ids.is_empty() && self.local_ids.len() != self.receptors.len() {
             return Err(Error::invalid(
                 "local_ids",
@@ -636,6 +687,12 @@ impl<'a> SendArrayBuilder<'a> {
             ("message", json_array(&self.messages)),
         ];
         if let Some(date) = self.date {
+            if date < 0 {
+                return Err(Error::invalid(
+                    "date",
+                    "must be a nonnegative Unix timestamp",
+                ));
+            }
             params.push(("date", date.to_string()));
         }
         if !self.message_types.is_empty() {
@@ -657,12 +714,7 @@ impl<'a> SendArrayBuilder<'a> {
         if let Some(tag) = self.tag {
             params.push(("tag", tag));
         }
-        if let Some(policy) = self.policy {
-            params.push(("policy", policy));
-        }
-        if let Some(media_id) = self.media_id {
-            params.push(("mediaid", media_id));
-        }
+        add_routing(&mut params, self.policy, self.media_id)?;
         Ok((self.client, params))
     }
 }
@@ -673,22 +725,31 @@ impl<'a> IntoFuture for SendArrayBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
+            let expected = self.receptors.len();
             let (client, params) = self.into_params()?;
             client
-                .call_list(Verb::Post, MODULE, "sendarray", params)
+                .call_send(MODULE, "sendarray", params, expected)
                 .await
         })
     }
 }
 
 /// Builds a call to `sms/statusbyreceptor`. Await it to run the query.
-#[derive(Debug)]
 #[must_use = "the query only runs when the builder is awaited"]
 pub struct StatusByReceptorBuilder<'a> {
     client: &'a Kavenegar,
     receptor: String,
     start_date: i64,
     end_date: Option<i64>,
+}
+
+impl std::fmt::Debug for StatusByReceptorBuilder<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusByReceptorBuilder")
+            .field("start_date", &self.start_date)
+            .field("end_date", &self.end_date)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'a> StatusByReceptorBuilder<'a> {
@@ -706,7 +767,7 @@ impl<'a> IntoFuture for StatusByReceptorBuilder<'a> {
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
             check::number("receptor", &self.receptor)?;
-            check_window(self.start_date, self.end_date)?;
+            check_window(self.start_date, self.end_date, 1)?;
 
             let mut params = vec![
                 ("receptor", self.receptor),
@@ -723,7 +784,6 @@ impl<'a> IntoFuture for StatusByReceptorBuilder<'a> {
 }
 
 /// Builds a call to `sms/selectoutbox`. Await it to run the query.
-#[derive(Debug)]
 #[must_use = "the query only runs when the builder is awaited"]
 pub struct SelectOutboxBuilder<'a> {
     client: &'a Kavenegar,
@@ -733,7 +793,7 @@ pub struct SelectOutboxBuilder<'a> {
 }
 
 impl<'a> SelectOutboxBuilder<'a> {
-    /// Ends the window at this Unix timestamp. Defaults to the current time.
+    /// Ends the window at this Unix timestamp, up to 24 hours after the start.
     pub fn end_date(mut self, end_date: i64) -> Self {
         self.end_date = Some(end_date);
         self
@@ -752,7 +812,7 @@ impl<'a> IntoFuture for SelectOutboxBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            check_window(self.start_date, self.end_date)?;
+            check_window(self.start_date, self.end_date, 1)?;
             if let Some(sender) = &self.sender {
                 check::number("sender", sender)?;
             }
@@ -771,7 +831,6 @@ impl<'a> IntoFuture for SelectOutboxBuilder<'a> {
 }
 
 /// Builds a call to `sms/latestoutbox`. Await it to run the query.
-#[derive(Debug)]
 #[must_use = "the query only runs when the builder is awaited"]
 pub struct LatestOutboxBuilder<'a> {
     client: &'a Kavenegar,
@@ -836,7 +895,7 @@ pub struct CountOutboxBuilder<'a> {
 }
 
 impl<'a> CountOutboxBuilder<'a> {
-    /// Ends the window at this Unix timestamp. Defaults to the current time.
+    /// Ends the window at this Unix timestamp, up to 24 hours after the start.
     pub fn end_date(mut self, end_date: i64) -> Self {
         self.end_date = Some(end_date);
         self
@@ -855,7 +914,7 @@ impl<'a> IntoFuture for CountOutboxBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            check_window(self.start_date, self.end_date)?;
+            check_window(self.start_date, self.end_date, 1)?;
             let mut params = vec![("startdate", self.start_date.to_string())];
             if let Some(end_date) = self.end_date {
                 params.push(("enddate", end_date.to_string()));
@@ -871,7 +930,6 @@ impl<'a> IntoFuture for CountOutboxBuilder<'a> {
 }
 
 /// Builds a call to `sms/receive`. Await it to fetch the messages.
-#[derive(Debug)]
 #[must_use = "the query only runs when the builder is awaited"]
 pub struct ReceiveBuilder<'a> {
     client: &'a Kavenegar,
@@ -912,12 +970,11 @@ impl<'a> IntoFuture for ReceiveBuilder<'a> {
 }
 
 /// Builds a call to `sms/inboxpaged`. Await it to run the query.
-#[derive(Debug)]
 #[must_use = "the query only runs when the builder is awaited"]
 pub struct InboxPagedBuilder<'a> {
     client: &'a Kavenegar,
     line_number: String,
-    is_read: Option<bool>,
+    is_read: bool,
     start_date: Option<i64>,
     end_date: Option<i64>,
     page_number: Option<u32>,
@@ -926,13 +983,13 @@ pub struct InboxPagedBuilder<'a> {
 impl<'a> InboxPagedBuilder<'a> {
     /// Fetches only messages not yet marked read.
     pub fn unread(mut self) -> Self {
-        self.is_read = Some(false);
+        self.is_read = false;
         self
     }
 
     /// Fetches only messages already marked read.
     pub fn already_read(mut self) -> Self {
-        self.is_read = Some(true);
+        self.is_read = true;
         self
     }
 
@@ -966,13 +1023,13 @@ impl<'a> IntoFuture for InboxPagedBuilder<'a> {
         Box::pin(async move {
             check::number("line_number", &self.line_number)?;
             if let Some(start) = self.start_date {
-                check_window(start, self.end_date)?;
+                check_window(start, self.end_date, 2)?;
             }
 
-            let mut params = vec![("linenumber", self.line_number)];
-            if let Some(is_read) = self.is_read {
-                params.push(("isread", if is_read { "1" } else { "0" }.to_owned()));
-            }
+            let mut params = vec![
+                ("linenumber", self.line_number),
+                ("isread", u8::from(self.is_read).to_string()),
+            ];
             if let Some(start_date) = self.start_date {
                 params.push(("startdate", start_date.to_string()));
             }
@@ -980,6 +1037,7 @@ impl<'a> IntoFuture for InboxPagedBuilder<'a> {
                 params.push(("enddate", end_date.to_string()));
             }
             if let Some(page_number) = self.page_number {
+                check::positive("page", page_number)?;
                 params.push(("pagenumber", page_number.to_string()));
             }
             self.client
@@ -990,7 +1048,6 @@ impl<'a> IntoFuture for InboxPagedBuilder<'a> {
 }
 
 /// Builds a call to `sms/countinbox`. Await it to run the query.
-#[derive(Debug)]
 #[must_use = "the query only runs when the builder is awaited"]
 pub struct CountInboxBuilder<'a> {
     client: &'a Kavenegar,
@@ -1001,7 +1058,7 @@ pub struct CountInboxBuilder<'a> {
 }
 
 impl<'a> CountInboxBuilder<'a> {
-    /// Ends the window at this Unix timestamp. Defaults to the current time.
+    /// Ends the window at this Unix timestamp, up to 24 hours after the start.
     pub fn end_date(mut self, end_date: i64) -> Self {
         self.end_date = Some(end_date);
         self
@@ -1026,7 +1083,7 @@ impl<'a> IntoFuture for CountInboxBuilder<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         Box::pin(async move {
-            check_window(self.start_date, self.end_date)?;
+            check_window(self.start_date, self.end_date, 1)?;
             if let Some(line_number) = &self.line_number {
                 check::number("line_number", line_number)?;
             }
@@ -1074,7 +1131,7 @@ impl MessageType {
 }
 
 /// Aggregate counters returned by `sms/countoutbox`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct OutboxCount {
     /// Start of the counted window, as a Unix timestamp.
@@ -1095,7 +1152,7 @@ pub struct OutboxCount {
 }
 
 /// Aggregate counters returned by `sms/countinbox`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub struct InboxCount {
     /// Start of the counted window, as a Unix timestamp.
@@ -1118,17 +1175,68 @@ fn join_ids(ids: impl IntoIterator<Item = i64>) -> String {
 
 /// Validates and joins the ids for status, select and cancel.
 fn message_id_list(ids: impl IntoIterator<Item = i64>) -> Result<String> {
-    let ids: Vec<i64> = ids.into_iter().collect();
+    let ids: Vec<i64> = check::batch(ids, MAX_MESSAGE_IDS);
     if ids.is_empty() {
         return Err(Error::invalid("message_ids", "must not be empty"));
     }
     if ids.len() > MAX_MESSAGE_IDS {
         return Err(Error::invalid(
             "message_ids",
-            format!("at most {MAX_MESSAGE_IDS} per call, got {}", ids.len()),
+            format!("at most {MAX_MESSAGE_IDS} per call"),
         ));
     }
     Ok(join_ids(ids))
+}
+
+fn add_routing(
+    params: &mut Vec<(&'static str, String)>,
+    policy: Option<String>,
+    media_id: Option<String>,
+) -> Result<()> {
+    if let Some(policy) = policy {
+        if policy.trim().is_empty() || policy.contains(char::is_control) {
+            return Err(Error::invalid(
+                "policy",
+                "use a non-empty policy without control characters",
+            ));
+        }
+        params.push(("policy", policy));
+    }
+    if let Some(id) = media_id {
+        check::media_id("media_id", &id)?;
+        params.push(("mediaid", id));
+    }
+    Ok(())
+}
+
+/// Handset display modes are specific to the 3000 line family.
+fn check_display_line(sender: &str) -> Result<()> {
+    let national = sender
+        .strip_prefix("+98")
+        .or_else(|| sender.strip_prefix("0098"))
+        .or_else(|| sender.strip_prefix("98"))
+        .unwrap_or(sender);
+    if !national.starts_with("3000") {
+        return Err(Error::invalid(
+            "message_type",
+            "display modes require a 3000 line",
+        ));
+    }
+    Ok(())
+}
+
+fn check_message(parameter: &'static str, text: &str, messenger: bool) -> Result<()> {
+    if text.trim().is_empty() {
+        return Err(Error::invalid(parameter, "must not be empty"));
+    }
+    let limit = if messenger { 4_000 } else { 1_800 };
+    if text.chars().nth(limit).is_some() {
+        return Err(Error::invalid(
+            parameter,
+            format!("at most {limit} characters per message"),
+        ));
+    }
+    Ok(())
 }
 
 fn check_recipient_count(count: usize) -> Result<()> {
@@ -1141,20 +1249,23 @@ fn check_recipient_count(count: usize) -> Result<()> {
     if count > MAX_RECIPIENTS {
         return Err(Error::invalid(
             "receptors",
-            format!("at most {MAX_RECIPIENTS} recipients per call, got {count}"),
+            format!("at most {MAX_RECIPIENTS} recipients per call"),
         ));
     }
     Ok(())
 }
 
-/// Rejects a window that ends before it starts, which Kavenegar answers with
-/// a 417. The longest allowed window differs per endpoint, so that check is
-/// left to the server.
-fn check_window(start: i64, end: Option<i64>) -> Result<()> {
+/// Validates the order and endpoint-specific duration of an explicit window.
+/// The server chooses the end when it is omitted.
+fn check_window(start: i64, end: Option<i64>, max_days: u8) -> Result<()> {
     match end {
         Some(end) if end < start => Err(Error::invalid(
             "end_date",
             "must not be earlier than start_date",
+        )),
+        Some(end) if end.abs_diff(start) > u64::from(max_days) * 86_400 => Err(Error::invalid(
+            "end_date",
+            format!("window must not exceed {} hours", u16::from(max_days) * 24),
         )),
         _ => Ok(()),
     }
@@ -1171,12 +1282,22 @@ fn json_array(values: &[String]) -> String {
     .to_string()
 }
 
+private_debug!(
+    SelectOutboxBuilder<'_>,
+    LatestOutboxBuilder<'_>,
+    ReceiveBuilder<'_>,
+    InboxPagedBuilder<'_>,
+    CountInboxBuilder<'_>,
+    OutboxCount,
+    InboxCount
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn client() -> Kavenegar {
-        Kavenegar::new("test-key")
+        crate::client::local_test_client()
     }
 
     #[test]
@@ -1233,7 +1354,7 @@ mod tests {
         let (_, params) = c
             .sms()
             .send(["0912", "0913"], "سلام")
-            .sender("10004346")
+            .sender("30004346")
             .message_type(MessageType::Flash)
             .tag("signup")
             .hide_recipient(true)
@@ -1248,7 +1369,7 @@ mod tests {
         };
         assert_eq!(get("receptor"), Some("0912,0913"));
         assert_eq!(get("message"), Some("سلام"));
-        assert_eq!(get("sender"), Some("10004346"));
+        assert_eq!(get("sender"), Some("30004346"));
         assert_eq!(get("type"), Some("0"));
         assert_eq!(get("tag"), Some("signup"));
         assert_eq!(get("hide"), Some("1"));
@@ -1368,7 +1489,7 @@ mod tests {
         let (_, params) = c
             .sms()
             .send_array(["0912", "0913"], ["a", "b"])
-            .sender("10004346")
+            .sender("30004346")
             .local_ids([1, 2])
             .message_type(MessageType::Flash)
             .into_params()
@@ -1400,6 +1521,69 @@ mod tests {
     }
 
     #[test]
+    fn message_limit_counts_characters_in_both_send_methods() {
+        let c = client();
+        let regular = "ش".repeat(1_800);
+        assert!(c.sms().send(["0912"], &regular).into_params().is_ok());
+        assert!(
+            c.sms()
+                .send(["0912"], format!("{regular}ش"))
+                .into_params()
+                .is_err()
+        );
+        let limit = "ش".repeat(4_000);
+        assert!(
+            c.sms()
+                .send(["0912"], &limit)
+                .domestic_messenger()
+                .into_params()
+                .is_ok()
+        );
+        assert!(
+            c.sms()
+                .send_array(["0912"], [&limit])
+                .sender("1000")
+                .into_params()
+                .is_err()
+        );
+        assert!(
+            c.sms()
+                .send_array(["0912"], [&limit])
+                .sender("1000")
+                .domestic_messenger()
+                .into_params()
+                .is_ok()
+        );
+        let long = format!("{limit}ش");
+        assert!(
+            c.sms()
+                .send(["0912"], &long)
+                .domestic_messenger()
+                .into_params()
+                .is_err()
+        );
+        assert!(
+            c.sms()
+                .send_array(["0912"], [long])
+                .domestic_messenger()
+                .sender("1000")
+                .into_params()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn oversized_iterators_stop_after_one_excess_item() {
+        let mut recipients = std::iter::repeat_n("0912", 1000);
+        let c = client();
+        assert!(c.sms().send(&mut recipients, "hi").into_params().is_err());
+        assert_eq!(recipients.count(), 799);
+        let mut ids = 0..1000;
+        assert!(message_id_list(&mut ids).is_err());
+        assert_eq!(ids.next(), Some(501));
+    }
+
+    #[test]
     fn id_lists_are_capped_at_five_hundred() {
         assert!(message_id_list(0..500).is_ok());
         assert!(message_id_list(0..501).is_err());
@@ -1407,10 +1591,15 @@ mod tests {
     }
 
     #[test]
-    fn a_backwards_window_is_rejected() {
-        assert!(check_window(100, Some(99)).is_err());
-        assert!(check_window(100, Some(100)).is_ok());
-        assert!(check_window(100, None).is_ok());
+    fn explicit_windows_are_bounded_without_timestamp_overflow() {
+        assert!(check_window(100, Some(99), 1).is_err());
+        assert!(check_window(100, Some(100), 1).is_ok());
+        assert!(check_window(100, None, 1).is_ok());
+        assert!(check_window(100, Some(86_500), 1).is_ok());
+        assert!(check_window(100, Some(86_501), 1).is_err());
+        assert!(check_window(100, Some(172_900), 2).is_ok());
+        assert!(check_window(100, Some(172_901), 2).is_err());
+        assert!(check_window(i64::MIN, Some(i64::MAX), 1).is_err());
     }
 
     #[test]
